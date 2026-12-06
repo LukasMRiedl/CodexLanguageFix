@@ -54,6 +54,14 @@ Der Aufruf baut und prüft die nativen Ziele. Das erzeugte Paket unter
 `dist/native-win-x64` enthält ausschließlich die EXE und Lizenzhinweise.
 Ein erfolgreich gebautes Paket ersetzt keine Ressourcen- oder Live-Abnahme.
 
+Für die Aktualisierung einer vorhandenen nativen Installation verwende in
+PowerShell 7 `./scripts/build-native.ps1 -Install`. Ein vorhandenes, geprüftes
+Paket lässt sich mit `./scripts/install-native.ps1` einspielen. Der Installer prüft die
+Begleitdateien und sichert nur die EXE, die er austauscht. Nach dem Neustart
+liegt die vorherige EXE unter
+`%LOCALAPPDATA%\Programs\CodexLanguageFix\rollback\CodexLanguageFix.exe`.
+Bei identischer Prüfsumme ist kein Austausch erforderlich.
+
 Der differenzielle Vergleich verwendet das unveränderte Verhalten der C#-Referenz:
 
 ```powershell

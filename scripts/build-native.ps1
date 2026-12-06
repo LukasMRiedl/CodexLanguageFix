@@ -1,7 +1,8 @@
 [CmdletBinding()]
 param(
     [string]$BuildDirectory = (Join-Path $PSScriptRoot '..\native\build'),
-    [string]$PackageDirectory = (Join-Path $PSScriptRoot '..\dist\native-win-x64')
+    [string]$PackageDirectory = (Join-Path $PSScriptRoot '..\dist\native-win-x64'),
+    [switch]$Install
 )
 $ErrorActionPreference = 'Stop'
 $source = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..\native'))
@@ -25,4 +26,7 @@ if ($LASTEXITCODE -ne 0) { throw 'Native tests failed. No product package was ge
 if ($LASTEXITCODE -ne 0) { throw 'Native package generation failed.' }
 Get-ChildItem -LiteralPath $PackageDirectory -Recurse -File | ForEach-Object {
     [pscustomobject]@{Path=[IO.Path]::GetRelativePath($PackageDirectory,$_.FullName);Bytes=$_.Length;Sha256=(Get-FileHash -LiteralPath $_.FullName -Algorithm SHA256).Hash}
+}
+if ($Install) {
+    & (Join-Path $PSScriptRoot 'install-native.ps1') -PackageDirectory $PackageDirectory
 }
