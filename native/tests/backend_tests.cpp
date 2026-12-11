@@ -331,7 +331,7 @@ void test_enabled_apps_setting() {
         "enabled apps are read as a whole list");
     require(parsed.language == "de", "settings after the app list are still read");
     require(clf::parse_settings_json(R"({"enabled":true})").enabled_apps
-            == std::vector<std::string>{"codex", "learnharness"},
+            == std::vector<std::string>{"codex", "learnharness.exe"},
         "only Codex and LearnHarness are enabled by default");
     require(clf::parse_settings_json(R"({"enabledApps":[]})").enabled_apps.empty(),
         "every app can be switched off");

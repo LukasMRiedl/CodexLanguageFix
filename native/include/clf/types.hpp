@@ -32,6 +32,6 @@ struct Settings {
     bool shortcut_reset_on_load{};
     std::string language{"auto"}; uint32_t shortcut_modifiers{3}, shortcut_vk{0xBC};
     // App keys (see app_identity) where correction is switched on; all others are off.
-    std::vector<std::string> enabled_apps{"codex", "learnharness"};
+    std::vector<std::string> enabled_apps{"codex", "learnharness.exe"};
 };
 }

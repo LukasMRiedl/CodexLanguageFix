@@ -546,9 +546,9 @@ class Desktop {
                              nullptr, 0) == CSTR_LESS_THAN;
     });
     std::vector<AppIdentity> apps{{"codex", L"Codex"},
-                                  {"learnharness", L"LearnHarness"}};
+                                  {"learnharness.exe", L"LearnHarness"}};
     for (auto &app : found)
-      if (app.key != "codex" && app.key != "learnharness")
+      if (app.key != "codex" && app.key != "learnharness.exe")
         apps.push_back(std::move(app));
     for (auto &key : settings.enabled_apps)
       if (std::none_of(apps.begin(), apps.end(),

@@ -9,37 +9,15 @@ Browsern. Grundlage ist die Codex-Erkennung: beschreibbare Text- und
 Dokumentfelder mit Tastaturfokus. Passwort-, Such-, Code-, Token-, Pfad- und
 andere technische Felder bleiben ausgeschlossen. Apps sind Opt-in: Ab Werk sind
 nur Codex und LearnHarness aktiv. Weitere Apps schaltest du unter „Aktiv in“ im
-Tray-Menü ein; die Auswahl steht als `enabledApps` in `settings.json`. Mit „Codex-Korrekturen vorbereiten“ sendet die App
-den Entwurf in allen aktiven Apps außer LearnHarness nach einer Tipppause vorab
-an Codex; eingesetzt wird das Ergebnis erst nach dem Tastenkürzel.
+Tray-Menü ein; die Auswahl steht als `enabledApps` in `settings.json`. Mit
+„Codex-Korrekturen vorbereiten“ sendet die App den Entwurf in allen aktiven Apps
+nach einer Tipppause vorab an Codex; eingesetzt wird das Ergebnis erst nach dem
+Tastenkürzel.
 
-Unterstützt werden außerdem Startprompts, der Chat, Freitextfelder für
-Lernaufgaben und Side Questions in der Desktop-Version von LearnHarness 0.7.0.
-Ab 2.2.0 zeigt ein kleiner Stift am Textzeiger, dass die Korrektur für das
-fokussierte Feld bereit ist. Ausgelöst wird sie über das eingestellte
-Tastenkürzel. Sie verwendet wie in Codex die bestehende Codex-Anmeldung.
-In LearnHarness werden Korrekturen ausschließlich manuell ausgelöst. Enthält
-das Eingabefeld einen eingebetteten Datei- oder Ordneranhang oder ein Zitat,
-korrigiere den Text vor dem Einfügen dieses Elements.
-
-## Lokalen LearnHarness-Fork freigeben
-
-Ab 2.1.6 lässt sich ein lokaler LearnHarness-Fork im Electron-Entwicklungsmodus
-freigeben. Lege dazu `%LOCALAPPDATA%\CodexLanguageFix\learnharness-fork.json`
-mit dem absoluten Pfad zur `electron.exe` dieses Forks und dessen lokaler Adresse
-an. Eine Konfiguration sieht etwa so aus.
-
-```json
-{
-  "executable": "C:\\Tools\\LearnHarness-Fork\\desktop\\electron.exe",
-  "origin": "http://localhost:3001"
-}
-```
-
-Erlaubt sind `http://localhost` oder `http://127.0.0.1` mit dem exakten Port.
-Starte danach Codex Language Fix neu. Der Worker prüft den Prozesspfad und die
-Adresse des LearnHarness-Dokuments vor dem Erfassen oder Bearbeiten eines Felds.
-Für den Fork gilt dieselbe manuelle Korrektur wie für die Standardinstallation.
+Ein kleiner Stift am Textzeiger zeigt, dass die Korrektur für das fokussierte
+Feld bereit ist. Ausgelöst wird sie über das eingestellte Tastenkürzel.
+LearnHarness wird wie jede andere App behandelt. Ein lokaler Fork, der über
+`electron.exe` läuft, erscheint im Menü als eigene App.
 
 ## Vergleichsreferenz
 

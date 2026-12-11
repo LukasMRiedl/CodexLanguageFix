@@ -60,11 +60,9 @@ std::wstring take(BSTR b) {
 }
 std::wstring text(IUIAutomationTextRange *r) {
   BSTR b{};
-  // LearnHarness may temporarily contain both the old and the new passage.
-  constexpr auto staging_limit = 2 * max_draft_length;
-  check(r->GetText(int(staging_limit + 1), &b));
+  check(r->GetText(int(max_draft_length + 1), &b));
   auto s = take(b);
-  if (s.size() > staging_limit)
+  if (s.size() > max_draft_length)
     throw std::runtime_error("text_limit");
   return s;
 }
@@ -101,48 +99,7 @@ Rect rect(RECT r) {
 }
 // other: correction unavailable (unknown, own, or switched-off app).
 // general: any other app; it uses the Codex editing path with generic fields.
-enum class Host { other, general, codex, learn_harness, learn_harness_fork };
-
-bool is_learn_harness(Host host) {
-  return host == Host::learn_harness || host == Host::learn_harness_fork;
-}
-
-struct LearnHarnessFork {
-  std::wstring executable, origin;
-};
-
-const std::optional<LearnHarnessFork> &learn_harness_fork() {
-  static const auto configured = []() -> std::optional<LearnHarnessFork> {
-    try {
-      const auto file = std::filesystem::path(application_directory()) /
-                        L"learnharness-fork.json";
-      std::ifstream input(file, std::ios::binary);
-      if (!input)
-        return {};
-      const auto config = json::parse(input);
-      const auto executable = utf16(config.at("executable").get<std::string>());
-      const std::filesystem::path path(executable);
-      const auto drive = path.root_name().wstring();
-      if (!path.is_absolute() || drive.size() != 2 || drive.back() != L':' ||
-          executable.find(L'\0') != executable.npos)
-        return {};
-      const auto origin = config.at("origin").get<std::string>();
-      if (!origin.starts_with("http://localhost:") &&
-          !origin.starts_with("http://127.0.0.1:"))
-        return {};
-      const auto port = std::string_view(origin).substr(origin.rfind(':') + 1);
-      unsigned value{};
-      const auto parsed = std::from_chars(port.data(), port.data() + port.size(), value);
-      if (parsed.ec != std::errc{} || parsed.ptr != port.data() + port.size() ||
-          value == 0 || value > 65535)
-        return {};
-      return LearnHarnessFork{executable, utf16(origin)};
-    } catch (...) {
-      return {};
-    }
-  }();
-  return configured;
-}
+enum class Host { other, general, codex };
 
 std::wstring lowercase(std::wstring s) {
   std::transform(s.begin(), s.end(), s.begin(),
@@ -172,40 +129,17 @@ Host host_kind(const std::wstring &s) {
       (s.find(L"\\windowsapps\\openai.codex_") != s.npos ||
        s.find(L"\\openai\\codex\\") != s.npos))
     return Host::codex;
-  if (name == L"electron.exe") {
-    const auto &fork = learn_harness_fork();
-    if (fork && CompareStringOrdinal(s.c_str(), -1, fork->executable.c_str(),
-                                     -1, TRUE) == CSTR_EQUAL)
-      return Host::learn_harness_fork;
-  }
   static const auto own_path = [] {
     std::wstring path(32768, L'\0');
     path.resize(GetModuleFileNameW(nullptr, path.data(), DWORD(path.size())));
     return lowercase(path);
   }();
-  if (s == own_path)
-    return Host::other;
-  if (name != L"learnharness.exe")
-    return Host::general;
-  static const auto installed_path = [] {
-    PWSTR raw{};
-    const auto result = SHGetKnownFolderPath(FOLDERID_LocalAppData, 0, nullptr, &raw);
-    std::unique_ptr<wchar_t, decltype(&CoTaskMemFree)> folder(raw, CoTaskMemFree);
-    if (FAILED(result) || !folder)
-      return std::wstring{};
-    auto path = std::wstring(folder.get()) + L"\\Programs\\learnharness\\LearnHarness.exe";
-    std::transform(path.begin(), path.end(), path.begin(),
-                   [](wchar_t c) { return wchar_t(towlower(c)); });
-    return path;
-  }();
-  return s == installed_path ? Host::learn_harness : Host::general;
+  return s == own_path ? Host::other : Host::general;
 }
 
 std::string app_key(Host host, const std::wstring &path) {
   if (host == Host::codex)
     return "codex";
-  if (is_learn_harness(host))
-    return "learnharness";
   return utf8(path.substr(path.find_last_of(L"\\/") + 1));
 }
 
@@ -537,38 +471,10 @@ class Accessor {
             t == UIA_DocumentControlTypeId) &&
            has_class(property(e, UIA_ClassNamePropertyId), L"ProseMirror");
   }
-  bool learn_harness_editor(IUIAutomationElement *e) {
-    if (type(e) != UIA_EditControlTypeId ||
-        !has_class(property(e, UIA_ClassNamePropertyId), L"lh-input"))
-      return false;
-    const auto name = property(e, UIA_NamePropertyId);
-    for (std::wstring_view label : {
-             L"What do you want to practice?", L"What do you want to learn?",
-             L"Ask, answer, or steer the lesson…",
-             L"Ask anything, or press Enter for the next one.",
-             L"Type your answer…", L"Type your own answer…",
-             L"Why this answer? Whatever comes to mind.",
-             L"Work here, think out loud.", L"Whatever comes to mind as you read."})
-      if (name == label)
-        return true;
-    return false;
-  }
-  bool side_question_editor(IUIAutomationElement *e) {
-    return type(e) == UIA_EditControlTypeId &&
-           property(e, UIA_NamePropertyId) == L"Side question";
-  }
-  bool fork_document(IUIAutomationElement *e) {
-    const auto doc = document(e);
-    if (!doc || property(doc.Get(), UIA_NamePropertyId) != L"Learning Harness")
-      return false;
-    const auto url = property(doc.Get(), UIA_ValueValuePropertyId);
-    const auto &origin = learn_harness_fork()->origin;
-    return url == origin || (url.starts_with(origin) && url[origin.size()] == L'/');
-  }
   bool structured(IUIAutomationElement *e) {
     int t = type(e);
     auto c = property(e, UIA_ClassNamePropertyId);
-    return shape(e) || learn_harness_editor(e) ||
+    return shape(e) ||
            (t == UIA_ComboBoxControlTypeId && has_class(c, L"cursor-text") &&
             has_class(c, L"overflow-y-auto")) ||
            (t == UIA_EditControlTypeId && has_class(c, L"overflow-y-auto") &&
@@ -747,8 +653,6 @@ class Accessor {
     check(e->get_CurrentIsPassword(&pass));
     if (!enabled || off || pass)
       return false;
-    const bool learn_harness = is_learn_harness(host);
-    const bool side_question = learn_harness && side_question_editor(e);
     ComPtr<IUIAutomationValuePattern> v;
     if (SUCCEEDED(
             e->GetCurrentPatternAs(UIA_ValuePatternId, IID_PPV_ARGS(&v))) &&
@@ -757,12 +661,7 @@ class Accessor {
       check(v->get_CurrentIsReadOnly(&ro));
       if (ro)
         return false;
-      // Chromium dispatches input and change events for a textarea ValuePattern write.
-      if (side_question)
-        return true;
     }
-    if (side_question)
-      return false;
     ComPtr<IUIAutomationTextPattern> t;
     if (SUCCEEDED(
             e->GetCurrentPatternAs(UIA_TextPatternId, IID_PPV_ARGS(&t))) &&
@@ -776,27 +675,7 @@ class Accessor {
       VariantClear(&ro);
       if (readonly)
         return false;
-      if (learn_harness) {
-        if (!learn_harness_editor(e))
-          return false;
-        // LearnHarness keeps the original file paths and citations outside the
-        // visible chip text. Only edit a draft whose text range is plain text.
-        ComPtr<IUIAutomationElementArray> children;
-        check(r->GetChildren(&children));
-        int count{};
-        if (children)
-          check(children->get_Length(&count));
-        for (int i = 0; i < count; ++i) {
-          ComPtr<IUIAutomationElement> child;
-          check(children->GetElement(i, &child));
-          if (type(child.Get()) != UIA_TextControlTypeId)
-            return false;
-        }
-        return true;
-      }
     }
-    if (learn_harness)
-      return false;
     if (host == Host::general)
       return (shape(e) || control_type == UIA_EditControlTypeId ||
               control_type == UIA_DocumentControlTypeId) &&
@@ -961,7 +840,6 @@ class Accessor {
       if (pid != int(s.process_id))
         return;
       if (rid(e) != s.runtime_id || !eligible(e) ||
-          (kind == Host::learn_harness_fork && !fork_document(e)) ||
           (exact && read(e) != s.text))
         return;
       if (match)
@@ -985,7 +863,7 @@ class Accessor {
         f = parent(f.Get());
       }
     }
-    if (is_learn_harness(kind))
+    if (kind != Host::codex)
       return {};
     // A noneditable Codex toolbar control or the trusted overlay may have
     // displaced focus. A different editable field was rejected above; resolve
@@ -1275,107 +1153,6 @@ class Accessor {
     }
     return false;
   }
-  bool select_learn_harness_exact(IUIAutomationElement *e, const Snapshot &s,
-                                  IUIAutomationTextRange *target,
-                                  const std::wstring &before, int start,
-                                  const std::wstring &expected) {
-    auto select = [&](IUIAutomationTextRange *range, int offset,
-                      const std::wstring &selected) {
-      if (!current(e, s))
-        return SelectionCheck::editor_changed;
-      if (read(e) != before)
-        return SelectionCheck::source_changed;
-      check(range->Select());
-      return wait_for_selection_exact([&] {
-        return selection(e, s, before, offset, selected);
-      });
-    };
-    const auto result = select(target, start, expected);
-    if (result == SelectionCheck::exact)
-      return true;
-    if (expected.empty() || (result != SelectionCheck::count_mismatch &&
-                             result != SelectionCheck::text_mismatch))
-      return false;
-
-    // Chromium can ignore Select across a wrapped passage in PathInput.
-    // Select backward from a verified caret, then prove both endpoints again.
-    const auto end = start + int(expected.size());
-    const auto caret = range(e, end, L"");
-    if (!caret || select(caret.Get(), end, L"") != SelectionCheck::exact ||
-        !selectkeys(expected, true, VK_LEFT))
-      return false;
-    return wait_for_selection_exact([&] {
-      return selection(e, s, before, start, expected);
-    }) == SelectionCheck::exact;
-  }
-  bool stage_replacement(IUIAutomationElement *e, const Snapshot &s, int start,
-                         const std::wstring &old, const std::wstring &replacement,
-                         const std::wstring &before) {
-    auto caret = range(e, start, old);
-    if (!caret)
-      return false;
-    check(caret->MoveEndpointByRange(TextPatternRangeEndpoint_Start, caret.Get(),
-                                    TextPatternRangeEndpoint_End));
-    const auto end = start + int(old.size());
-    if (!select_learn_harness_exact(e, s, caret.Get(), before, end, L""))
-      return false;
-
-    auto discard_staged = [&] {
-      if (!current(e, s))
-        return false;
-      const auto actual = read(e);
-      if (actual.size() <= before.size())
-        return false;
-      const auto count = actual.size() - before.size();
-      const auto inserted = actual.substr(end, count);
-      if (!std::wstring_view(replacement).starts_with(inserted) ||
-          actual.compare(0, end, before, 0, end) != 0 ||
-          actual.compare(end + count, std::wstring::npos, before, end,
-                         std::wstring::npos) != 0)
-        return false;
-      auto inserted_range = range(e, end, inserted);
-      if (inserted_range && select_learn_harness_exact(e, s, inserted_range.Get(), actual, end,
-                                         inserted) && input(L""))
-        wait_for_exact(before, [&]() -> std::optional<std::wstring> { return read(e); },
-                       [&] { return current(e, s); });
-      return false;
-    };
-
-    // Keep the original passage until all of the replacement is visible.
-    auto staged = before;
-    auto boundaries = grapheme_boundaries(replacement);
-    boundaries.push_back(int(replacement.size()));
-    constexpr int batch_length = 24;
-    for (size_t first = 0; first + 1 < boundaries.size();) {
-      auto last = first + 1;
-      while (last + 1 < boundaries.size() &&
-             boundaries[last + 1] - boundaries[first] <= batch_length)
-        ++last;
-      const int offset = boundaries[first];
-      const auto part = replacement.substr(offset, boundaries[last] - offset);
-      // PathInput recreates its text nodes after native input. The text can
-      // become readable before Chromium reports the caret in the new nodes.
-      if (wait_for_selection_exact([&] {
-            return selection(e, s, staged, end + offset, L"");
-          }) != SelectionCheck::exact ||
-          !input(part))
-        return discard_staged();
-      staged.insert(end + offset, part);
-      if (wait_for_exact(staged, [&]() -> std::optional<std::wstring> { return read(e); },
-                         [&] { return current(e, s); }) != WriteCheck::exact)
-        return discard_staged();
-      signal_worker("uia-phase:write_progress\n");
-      first = last;
-    }
-
-    auto original = range(e, start, old);
-    if (!original || !select_learn_harness_exact(e, s, original.Get(), staged, start, old) ||
-        !input(L""))
-      return discard_staged();
-    staged.erase(start, old.size());
-    return wait_for_exact(staged, [&]() -> std::optional<std::wstring> { return read(e); },
-                          [&] { return current(e, s); }) == WriteCheck::exact;
-  }
   bool patch(IUIAutomationElement *e, const Snapshot &s, int start,
              const std::wstring &old, const std::wstring &replacement) {
     if (!current(e, s) || !simple(old) || !simple(replacement))
@@ -1384,8 +1161,6 @@ class Accessor {
     if (start < 0 || size_t(start) > before.size() ||
         before.substr(start, old.size()) != old)
       return false;
-    if (s.host == "LearnHarness" && !old.empty() && !replacement.empty())
-      return stage_replacement(e, s, start, old, replacement, before);
     int selectionStart = start;
     std::wstring anchorText = old;
     if (old.empty() && !before.empty()) {
@@ -1407,28 +1182,22 @@ class Accessor {
     auto r = range(e, selectionStart, anchorText);
     if (!r)
       return false;
-    // Arrow-key selection can stop at a visual wrap in LearnHarness.
-    // Validate the exact selected text and its position below before writing.
-    const bool select_range = s.host == "LearnHarness" && !old.empty();
-    if (!select_range)
-      check(r->MoveEndpointByRange(TextPatternRangeEndpoint_End, r.Get(),
-                                    TextPatternRangeEndpoint_Start));
+    check(r->MoveEndpointByRange(TextPatternRangeEndpoint_End, r.Get(),
+                                  TextPatternRangeEndpoint_Start));
     if (!current(e, s) || read(e) != before)
       return false;
     check(r->Select());
-    if (!select_range) {
-      if (wait_for_selection_exact([&] {
-            return selection(e, s, before, selectionStart, L"");
-          }) != SelectionCheck::exact)
+    if (wait_for_selection_exact([&] {
+          return selection(e, s, before, selectionStart, L"");
+        }) != SelectionCheck::exact)
+      return false;
+    if (!current(e, s) || read(e) != before)
+      return false;
+    if (old.empty()) {
+      if (selectionStart < start && !selectkeys(anchorText, false))
         return false;
-      if (!current(e, s) || read(e) != before)
-        return false;
-      if (old.empty()) {
-        if (selectionStart < start && !selectkeys(anchorText, false))
-          return false;
-      } else if (!selectkeys(old))
-        return false;
-    }
+    } else if (!selectkeys(old))
+      return false;
     if (wait_for_selection_exact([&] {
           return selection(e, s, before, start, old);
         }) != SelectionCheck::exact)
@@ -1953,8 +1722,7 @@ public:
         }
         bool isEditable = editable(f.Get());
         if (isEditable) {
-          if (eligible(f.Get()) &&
-              (host != Host::learn_harness_fork || fork_document(f.Get())))
+          if (eligible(f.Get()))
             e = f;
           else {
             captureReason = CaptureReason::focused_non_composer;
@@ -2001,9 +1769,7 @@ public:
       check(e->get_CurrentProcessId(&ep));
       s.process_id = ep;
       s.host_window = reinterpret_cast<uint64_t>(hwnd);
-      if (is_learn_harness(host))
-        s.host = "LearnHarness";
-      else if (host == Host::general)
+      if (host == Host::general)
         s.host = "App";
       s.runtime_id = rid(e.Get());
       s.text = read(e.Get());
@@ -2028,15 +1794,13 @@ public:
             v)
           s.read_method = "value_pattern";
       }
-      if (s.field_category == "chat" ||
-          (is_learn_harness(host) && s.read_method == "text_pattern")) {
+      if (s.field_category == "chat") {
         auto name = property(e.Get(), UIA_NamePropertyId);
         auto trimmed = s.text;
         while (!trimmed.empty() &&
                (trimmed.back() == L'\r' || trimmed.back() == L'\n'))
           trimmed.pop_back();
-        if ((!name.empty() && name == trimmed) ||
-            (is_learn_harness(host) && s.text.find(L'\uFFFC') != s.text.npos)) {
+        if (!name.empty() && name == trimmed) {
           captureReason = CaptureReason::ambiguous_placeholder;
           return {};
         }
@@ -2185,12 +1949,6 @@ public:
       out.status = "unsafe_edit_plan";
       return out;
     }
-    constexpr size_t side_question_max_chars = 8000;
-    if (s.host == "LearnHarness" && s.read_method == "value_pattern" &&
-        replacement.size() > side_question_max_chars) {
-      out.status = "text_limit";
-      return out;
-    }
     struct Target : EditTarget {
       Accessor &a;
       IUIAutomationElement *e;
@@ -2289,8 +2047,6 @@ std::optional<AppIdentity> app_identity(uint32_t pid) {
   AppIdentity app{app_key(host, lower), {}};
   if (host == Host::codex)
     app.name = L"Codex";
-  else if (is_learn_harness(host))
-    app.name = L"LearnHarness";
   else {
     // Prefer the product's own description, e.g. "Google Chrome".
     DWORD ignored{};
