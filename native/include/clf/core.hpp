@@ -51,7 +51,7 @@ struct ToolbarAssociation { Rect surface_bounds; std::vector<Rect> occupied_boun
 std::optional<ToolbarAssociation> associate_toolbar(Rect editor, Rect document,
     const std::vector<ComposerControlBounds>& controls, double dpi_scale);
 std::optional<Rect> overlay_placement(const Snapshot& snapshot, Rect screen, double scale);
-// Square pen indicator right of the text caret; empty unless the caret lies in the editor.
-std::optional<Rect> pen_bounds(const Snapshot& snapshot, Rect caret, double scale);
+// Square pen indicator at the text caret, or beside the editor when the caret is unknown.
+std::optional<Rect> pen_bounds(const Snapshot& snapshot, std::optional<Rect> caret, double scale);
 bool same_editor(const Snapshot& a, const Snapshot& b);
 }

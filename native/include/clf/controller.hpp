@@ -7,6 +7,9 @@ namespace clf {
 struct ViewState {
   std::optional<Snapshot> snapshot;
   bool busy{}, can_undo{}, shortcut_eligible{};
+  // The shortcut would correct the focused field now: Codex is usable and the
+  // field holds non-blank text within the length limit.
+  bool available{};
   std::wstring message, last_status;
 };
 class Controller {

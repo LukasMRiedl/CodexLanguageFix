@@ -110,7 +110,11 @@ public:
   bool hold = true;
   std::atomic<int> calls{}, prepares{}, cancelled{}, auxiliary_calls{};
   bool hold_auxiliary{};
-  void warm_up(std::stop_token = {}) override {}
+  const char *warm_up_error{};
+  void warm_up(std::stop_token = {}) override {
+    if (warm_up_error)
+      throw AppError(warm_up_error);
+  }
   Correction correct(const std::wstring &text,
                      std::stop_token stop = {}) override {
     ++calls;
@@ -151,7 +155,46 @@ public:
 void visible(Controller &controller) {
   until([&] { return controller.view().snapshot.has_value(); });
 }
-void test_exact_undo() {
+void test_availability() {
+  Composer c;
+  Backend b;
+  Controller controller(c, b, Settings{}, [] {});
+  until([&] { return controller.view().available; });
+  c.text(std::wstring(20001, L'a'));
+  controller.tick();
+  until([&] { return !controller.view().available; });
+  require(controller.view().snapshot.has_value(), "long_text_still_shown");
+  c.text(L"Der Satz ist korekt.");
+  controller.tick();
+  until([&] { return controller.view().available; });
+  controller.correct(true);
+  until([&] { return b.calls == 1; });
+  require(!controller.view().available, "busy_unavailable");
+  b.release();
+  until([&] { return controller.view().can_undo && controller.view().available; });
+  c.text(L"  \n ");
+  controller.tick();
+  until([&] { return !controller.view().snapshot; });
+  require(!controller.view().available, "blank_unavailable");
+  c.text(L"Text");
+  {
+    std::lock_guard lock(c.gate);
+    c.current->keyboard_focused = false;
+  }
+  controller.tick();
+  until([&] { return controller.view().snapshot.has_value(); });
+  require(!controller.view().available, "unfocused_unavailable");
+
+  Composer signed_out_composer;
+  Backend signed_out;
+  signed_out.warm_up_error = "OpenAiLoginRequired";
+  Controller blocked(signed_out_composer, signed_out, Settings{}, [] {});
+  visible(blocked);
+  std::this_thread::sleep_for(50ms);
+  blocked.tick();
+  std::this_thread::sleep_for(50ms);
+  require(!blocked.view().available, "signed_out_unavailable");
+}void test_exact_undo() {
   Composer c;
   Backend b;
   Controller controller(c, b, Settings{}, [] {});
@@ -376,6 +419,7 @@ void test_shutdown_cancels_all_work() {
 int main() {
   try {
     set_language("de");
+    test_availability();
     test_exact_undo();
     test_editing_ends_before_layout_refresh();
     test_changed_text();
@@ -389,7 +433,7 @@ int main() {
     test_disabled_and_settings_cancel();
     test_identity_rejected_without_poll();
     test_shutdown_cancels_all_work();
-    std::cout << "17 controller scenarios passed\n";
+    std::cout << "18 controller scenarios passed\n";
     return 0;
   } catch (const std::exception &e) {
     std::cerr << e.what() << '\n';

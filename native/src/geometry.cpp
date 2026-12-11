@@ -348,21 +348,23 @@ std::optional<Rect> overlay_placement(const Snapshot& snapshot, Rect screen, dou
         snapshot.right_control, snapshot.placement_bounds, snapshot.editor_text_bounds);
 }
 
-std::optional<Rect> pen_bounds(const Snapshot& snapshot, Rect caret, double scale) {
-    if (caret.empty || caret.height <= 0 || scale <= 0) return std::nullopt;
-    // Nothing to correct yet in an empty or blank field.
-    if (std::all_of(snapshot.text.begin(), snapshot.text.end(), [](wchar_t c) { return iswspace(c) != 0; }))
-        return std::nullopt;
-    const double x = caret.x + caret.width / 2, y = caret.y + caret.height / 2;
-    const auto hit = [x, y](Rect r) {
-        return !r.empty && x >= r.x && x < r.x + r.width && y >= r.y && y < r.y + r.height;
-    };
+std::optional<Rect> pen_bounds(const Snapshot& snapshot, std::optional<Rect> caret, double scale) {
     const Rect editor = snapshot.editor_bounds.value_or(snapshot.bounds);
-    if (!hit(editor) || (snapshot.right_control && hit(*snapshot.right_control)))
-        return std::nullopt;
-    // Under half the line height, at the caret's upper right; the tip points down at it.
-    const double size = std::round(std::max(caret.height * .45, 8 * scale));
-    return Rect{std::round(caret.x + caret.width + scale), std::round(caret.y - size * .1), size, size};
+    if (scale <= 0 || editor.empty || editor.width <= 0 || editor.height <= 0) return std::nullopt;
+    if (caret && !caret->empty && caret->height > 0) {
+        const double x = caret->x + caret->width / 2, y = caret->y + caret->height / 2;
+        const auto hit = [x, y](Rect r) {
+            return !r.empty && x >= r.x && x < r.x + r.width && y >= r.y && y < r.y + r.height;
+        };
+        if (hit(editor) && !(snapshot.right_control && hit(*snapshot.right_control))) {
+            // Under half the line height, at the caret's upper right; the tip points down at it.
+            const double size = std::round(std::max(caret->height * .45, 8 * scale));
+            return Rect{std::round(caret->x + caret->width + scale), std::round(caret->y - size * .1), size, size};
+        }
+    }
+    // Without a usable caret, mark the field itself just outside its upper right corner.
+    const double size = std::round(10 * scale);
+    return Rect{std::round(editor.x + editor.width + 2 * scale), std::round(editor.y + 2 * scale), size, size};
 }
 
 bool same_editor(const Snapshot& a, const Snapshot& b) {

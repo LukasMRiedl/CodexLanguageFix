@@ -743,16 +743,18 @@ class Desktop {
     return true;
   }
   bool pen_ready() const {
-    return hotkeyRegistered && settings.enabled && !settingsWindow &&
-           state.snapshot && !state.busy;
+    if (!hotkeyRegistered || !settings.enabled || settingsWindow ||
+        !state.snapshot || !state.available)
+      return false;
+    // The shortcut reaches the field only while its window is in front.
+    HWND host = reinterpret_cast<HWND>(state.snapshot->host_window);
+    return host && GetAncestor(GetForegroundWindow(), GA_ROOT) ==
+                       GetAncestor(host, GA_ROOT);
   }
   // Screen bounds of the host's text caret. Chromium and Electron expose a
   // system caret for magnifiers through MSAA; classic controls have one anyway.
   std::optional<Rect> caret() {
     HWND host = reinterpret_cast<HWND>(state.snapshot->host_window);
-    if (!host || GetAncestor(GetForegroundWindow(), GA_ROOT) !=
-                     GetAncestor(host, GA_ROOT))
-      return std::nullopt;
     GUITHREADINFO gui{sizeof(gui)};
     HWND window = host;
     if (GetGUIThreadInfo(GetWindowThreadProcessId(host, nullptr), &gui))
@@ -785,9 +787,8 @@ class Desktop {
     caretPending = false;
     std::optional<Rect> box;
     if (pen_ready())
-      if (auto bounds = caret())
-        box = pen_bounds(*state.snapshot, *bounds,
-                         GetDpiForWindow(status) / 96.);
+      box = pen_bounds(*state.snapshot, caret(),
+                       GetDpiForWindow(status) / 96.);
     if (!box || !pen_bitmap(int(box->width))) {
       if (IsWindowVisible(pen))
         ShowWindow(pen, SW_HIDE);

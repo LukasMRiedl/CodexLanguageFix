@@ -22,6 +22,11 @@ bool whitespace(const std::wstring &text) {
                   c == 0x2029 || c == 0x202f || c == 0x205f || c == 0x3000;
          });
 }
+// Errors after which no correction can succeed until the user acts.
+bool unusable(const std::string &key) {
+  return key == "OpenAiLoginRequired" || key == "LunaUnavailable" ||
+         key == "CodexNotInstalled" || key == "CodexAppServerStartFailed";
+}
 std::wstring count_message(int count) {
   return translate(count == 1 ? "ChangeCountOne" : "ChangeCountMany",
                    {std::to_wstring(count)}) +
@@ -40,6 +45,9 @@ struct Controller::Impl {
   std::deque<std::function<void()>> queue;
   bool stopping{}, tick_pending{}, focus_dirty{}, layout_dirty{}, in_settings{};
   std::atomic<uint64_t> focus_generation{};
+  // False until the warm-up finished, and after an error that rules out
+  // corrections; any successful request makes Codex usable again.
+  std::atomic<bool> codex_usable{};
   std::mutex cancel_mutex;
   std::stop_source request_cancel;
   std::jthread actor, warmup, request, auxiliary;
@@ -89,10 +97,15 @@ struct Controller::Impl {
       }
     });
     warmup = std::jthread([this](std::stop_token stop) {
+      bool usable = true;
       try {
         backend.warm_up(stop);
+      } catch (const AppError &e) {
+        usable = !unusable(e.key);
       } catch (...) {
       }
+      if (!stop.stop_requested())
+        set_usable(usable);
     });
     tick();
   }
@@ -126,6 +139,10 @@ struct Controller::Impl {
     }
     wake.notify_one();
   }
+  void set_usable(bool usable) {
+    if (codex_usable.exchange(usable) != usable)
+      tick();
+  }
   void cancel_request() {
     std::lock_guard lock(cancel_mutex);
     request_cancel.request_stop();
@@ -145,7 +162,7 @@ struct Controller::Impl {
     {
       std::lock_guard lock(view_mutex);
       state.snapshot.reset();
-      state.shortcut_eligible = false;
+      state.shortcut_eligible = state.available = false;
       state.can_undo = false;
       state.busy = busy;
     }
@@ -206,6 +223,10 @@ struct Controller::Impl {
         try {
           backend.prepare(raw->snapshot.text, raw->cancel.get_token());
           succeeded = !raw->cancel.stop_requested();
+          set_usable(true);
+        } catch (const AppError &e) {
+          if (unusable(e.key))
+            set_usable(false);
         } catch (...) {
         }
         {
@@ -257,6 +278,8 @@ struct Controller::Impl {
       state.snapshot = std::move(snapshot);
       state.busy = busy;
       state.shortcut_eligible = state.snapshot->keyboard_focused;
+      state.available = state.shortcut_eligible && !busy && codex_usable &&
+                        state.snapshot->text.size() <= 20000;
       state.can_undo = can_undo && !busy;
       state.message = std::move(label);
     }
@@ -304,7 +327,7 @@ struct Controller::Impl {
         std::lock_guard lock(view_mutex);
         focus_generation.fetch_add(1);
         state.snapshot.reset();
-        state.shortcut_eligible = false;
+        state.shortcut_eligible = state.available = false;
         state.can_undo = false;
       }
       cancel_request();
@@ -386,6 +409,7 @@ struct Controller::Impl {
             if (cancel.stop_requested() || generation != focus_generation.load())
               throw AppError("CheckCancelled");
             auto outcome = backend.correct(snapshot.text, cancel);
+            set_usable(true);
             post([this, snapshot, generation, cancel,
                   outcome = std::move(outcome)] {
               try {
@@ -424,6 +448,8 @@ struct Controller::Impl {
               finish_request();
             });
           } catch (const AppError &e) {
+            if (unusable(e.key))
+              set_usable(false);
             post([this, snapshot, key = e.key, args = e.args, cancel] {
               message(
                   translate(cancel.stop_requested() ? "CheckCancelled" : key,
@@ -497,7 +523,10 @@ struct Controller::Impl {
                        translate("ResponseTime",
                                  {std::to_wstring(outcome.elapsed_ms)});
             }
+            set_usable(true);
           } catch (const AppError &e) {
+            if (unusable(e.key))
+              set_usable(false);
             result = translate(e.key, e.args);
           } catch (...) {
             result = translate("UnexpectedConnectionFailure");
