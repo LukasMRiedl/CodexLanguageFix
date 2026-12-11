@@ -744,7 +744,9 @@ class Desktop {
   }
   bool pen_ready() const {
     return hotkeyRegistered && settings.enabled && !settingsWindow &&
-           state.snapshot && !state.busy;
+           state.snapshot && !state.busy &&
+           std::any_of(state.snapshot->text.begin(), state.snapshot->text.end(),
+                       [](wchar_t c) { return !iswspace(c); });
   }
   // Screen bounds of the host's text caret. Chromium and Electron expose a
   // system caret for magnifiers through MSAA; classic controls have one anyway.
