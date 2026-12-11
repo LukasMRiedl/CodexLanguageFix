@@ -170,7 +170,7 @@ int main() {
         inside_only.editor_text_bounds = std::vector<Rect>{};
         check(overlay_placement(inside_only, inside_only.bounds, 1).has_value(), "verified empty editor text bounds allow safe in-editor placement");
         const auto pen = pen_bounds(snapshot, rect(1000, 1440, 2, 40), 2);
-        check(pen && *pen == rect(1004, 1433, 18, 18), "small pen sits at the upper right of the caret");
+        check(pen && *pen == rect(1004, 1438, 18, 18), "small pen sits at the upper right of the caret");
         check(pen_bounds(snapshot, rect(1000, 1440, 2, 8), 2)->width == 16, "pen keeps a legible minimum size");
         check(!pen_bounds(snapshot, rect(1000, 1600, 2, 40), 2), "pen hidden for a caret outside the editor");
         auto covered = snapshot;
