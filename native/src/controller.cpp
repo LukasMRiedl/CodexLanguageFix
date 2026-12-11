@@ -240,13 +240,6 @@ struct Controller::Impl {
         transient.clear();
     }
     observe(*snapshot);
-    bool ready = false;
-    if (!handled && preparation && observed &&
-        unchanged(*observed, *snapshot) &&
-        unchanged(preparation->snapshot, *snapshot)) {
-      std::lock_guard lock(preparation->gate);
-      ready = preparation->finished && preparation->succeeded;
-    }
     const bool can_undo = undo_state &&
                           same_editor(undo_state->snapshot, *snapshot) &&
                           snapshot->text == undo_state->corrected;
@@ -257,8 +250,6 @@ struct Controller::Impl {
       label = translate("Checking");
     else if (can_undo)
       label = count_message(undo_state->changes);
-    else if (ready)
-      label = translate("CorrectionReady");
     {
       std::lock_guard lock(view_mutex);
       if (generation != focus_generation.load())
