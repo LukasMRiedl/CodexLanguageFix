@@ -31,7 +31,7 @@ struct Settings {
     int version{2}; bool enabled{true}, start_with_windows{true}, prepare{}, notice_shown{};
     bool shortcut_reset_on_load{};
     std::string language{"auto"}; uint32_t shortcut_modifiers{3}, shortcut_vk{0xBC};
-    // App keys (see app_identity) where correction is switched off; all others are on.
-    std::vector<std::string> disabled_apps;
+    // App keys (see app_identity) where correction is switched on; all others are off.
+    std::vector<std::string> enabled_apps{"codex", "learnharness"};
 };
 }

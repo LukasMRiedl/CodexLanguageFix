@@ -499,10 +499,10 @@ class Desktop {
     HMENU apps = CreatePopupMenu();
     menuApps = known_apps();
     for (size_t i = 0; i < menuApps.size(); ++i) {
-      bool off = std::find(settings.disabled_apps.begin(),
-                           settings.disabled_apps.end(),
-                           menuApps[i].key) != settings.disabled_apps.end();
-      AppendMenuW(apps, MF_STRING | (off ? 0 : MF_CHECKED),
+      bool on = std::find(settings.enabled_apps.begin(),
+                          settings.enabled_apps.end(),
+                          menuApps[i].key) != settings.enabled_apps.end();
+      AppendMenuW(apps, MF_STRING | (on ? MF_CHECKED : 0),
                   apps_first_id + i, menuApps[i].name.c_str());
     }
     AppendMenuW(menu, MF_POPUP, reinterpret_cast<UINT_PTR>(apps),
@@ -520,7 +520,7 @@ class Desktop {
     if (id)
       command(id);
   }
-  // Codex and LearnHarness, every app with a visible window, and switched-off
+  // Codex and LearnHarness, every app with a visible window, and switched-on
   // apps that are not running, in that order.
   std::vector<AppIdentity> known_apps() {
     std::vector<AppIdentity> found;
@@ -550,7 +550,7 @@ class Desktop {
     for (auto &app : found)
       if (app.key != "codex" && app.key != "learnharness")
         apps.push_back(std::move(app));
-    for (auto &key : settings.disabled_apps)
+    for (auto &key : settings.enabled_apps)
       if (std::none_of(apps.begin(), apps.end(),
                        [&](auto &a) { return a.key == key; }))
         apps.push_back({key, utf16(key)});
@@ -561,13 +561,13 @@ class Desktop {
   void command(UINT id) {
     if (id >= apps_first_id && id < apps_first_id + menuApps.size()) {
       auto candidate = settings;
-      auto &off = candidate.disabled_apps;
+      auto &on = candidate.enabled_apps;
       const auto &key = menuApps[id - apps_first_id].key;
-      auto at = std::find(off.begin(), off.end(), key);
-      if (at == off.end())
-        off.push_back(key);
+      auto at = std::find(on.begin(), on.end(), key);
+      if (at == on.end())
+        on.push_back(key);
       else
-        off.erase(at);
+        on.erase(at);
       persist(candidate);
       controller->changed(true, true);
       return;

@@ -209,31 +209,31 @@ std::string app_key(Host host, const std::wstring &path) {
   return utf8(path.substr(path.find_last_of(L"\\/") + 1));
 }
 
-// The tray menu writes the switched-off apps to the settings file; reread it
-// only when the file changes.
-bool app_disabled(const std::string &key) {
+// Apps are opt-in: the tray menu writes the switched-on apps to the settings
+// file. Reread it only when the file changes.
+bool app_enabled(const std::string &key) {
   static std::mutex gate;
   static std::filesystem::file_time_type stamp{};
-  static std::vector<std::string> disabled;
+  static std::vector<std::string> enabled = Settings{}.enabled_apps;
   static const auto file =
       std::filesystem::path(application_directory()) / L"settings.json";
   std::lock_guard lock(gate);
   std::error_code error;
   const auto changed = std::filesystem::last_write_time(file, error);
   if (error)
-    disabled.clear();
+    enabled = Settings{}.enabled_apps;
   else if (changed != stamp) {
     stamp = changed;
-    disabled = load_settings().disabled_apps;
+    enabled = load_settings().enabled_apps;
   }
-  return std::find(disabled.begin(), disabled.end(), key) != disabled.end();
+  return std::find(enabled.begin(), enabled.end(), key) != enabled.end();
 }
 
 Host editor_host(DWORD pid) {
   const auto path = lowercase(image_path(pid));
   const auto host = host_kind(path);
-  return host == Host::other || app_disabled(app_key(host, path)) ? Host::other
-                                                                   : host;
+  return host != Host::other && app_enabled(app_key(host, path)) ? host
+                                                                 : Host::other;
 }
 json jr(Rect r) { return {r.x, r.y, r.width, r.height, r.empty}; }
 Rect rj(const json &j) { return {j.at(0), j.at(1), j.at(2), j.at(3), j.at(4)}; }

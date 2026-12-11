@@ -39,14 +39,14 @@ enum class Property : std::size_t {
     shortcut_modifiers,
     shortcut_virtual_key,
     correction_provider,
-    disabled_apps,
+    enabled_apps,
     count
 };
 
 constexpr std::array<std::wstring_view, static_cast<std::size_t>(Property::count)> property_names{
     L"settingsVersion", L"enabled", L"startWithWindows", L"prepareLunaCorrections",
     L"firstRunNoticeShown", L"language", L"shortcutModifiers", L"shortcutVirtualKey",
-    L"correctionProvider", L"disabledApps"
+    L"correctionProvider", L"enabledApps"
 };
 
 struct CapturedProperties {
@@ -179,8 +179,8 @@ bool invalid_for_deserializer(Property property, const ordered_json& value) {
         case Property::shortcut_virtual_key:
             read_value(captured, property, probe.shortcut_vk);
             break;
-        case Property::disabled_apps:
-            read_value(captured, property, probe.disabled_apps);
+        case Property::enabled_apps:
+            read_value(captured, property, probe.enabled_apps);
             break;
         case Property::correction_provider:
         case Property::count:
@@ -305,7 +305,7 @@ Settings parse_settings_json(std::string_view json_bytes) {
             } else if (event == ordered_json::parse_event_t::object_start) {
                 capture_property(ordered_json::object());
             } else if (event == ordered_json::parse_event_t::array_start
-                && *pending_property != Property::disabled_apps) {
+                && *pending_property != Property::enabled_apps) {
                 capture_property(ordered_json::array());
             } else if (event == ordered_json::parse_event_t::array_end) {
                 // The app list is read whole, once its closing bracket is parsed.
@@ -326,7 +326,7 @@ Settings parse_settings_json(std::string_view json_bytes) {
         read_value(properties, Property::language, settings.language);
         read_value(properties, Property::shortcut_modifiers, settings.shortcut_modifiers);
         read_value(properties, Property::shortcut_virtual_key, settings.shortcut_vk);
-        read_value(properties, Property::disabled_apps, settings.disabled_apps);
+        read_value(properties, Property::enabled_apps, settings.enabled_apps);
         if (!preserve_prepare_choice(properties)) settings.prepare = false;
         if (!valid_shortcut(settings)) {
             settings.shortcut_modifiers = 3;
@@ -386,7 +386,7 @@ void save_settings(const Settings& settings) {
         root["language"] = settings.language;
         root["shortcutModifiers"] = settings.shortcut_modifiers;
         root["shortcutVirtualKey"] = settings.shortcut_vk;
-        root["disabledApps"] = settings.disabled_apps;
+        root["enabledApps"] = settings.enabled_apps;
         const auto path = directory / L"settings.json";
         auto temporary = path;
         temporary += L".tmp";
