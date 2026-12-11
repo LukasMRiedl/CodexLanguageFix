@@ -280,8 +280,9 @@ void test_worker_failure_recovers() {
   controller.correct();
   until([&] { return controller.view().can_undo; });
 }
-void test_preparation_adopted_once() {
+void test_preparation_adopted_once(const char *host) {
   Composer c;
+  c.current->host = host;
   Backend b;
   Settings settings;
   settings.prepare = true;
@@ -400,7 +401,8 @@ int main() {
     test_partial_not_retried();
     test_stale_undo();
     test_worker_failure_recovers();
-    test_preparation_adopted_once();
+    test_preparation_adopted_once("Codex");
+    test_preparation_adopted_once("App");
     test_learn_harness_requires_manual_correction();
     test_disabled_and_settings_cancel();
     test_identity_rejected_without_poll();

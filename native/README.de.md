@@ -9,8 +9,9 @@ Browsern. Grundlage ist die Codex-Erkennung: beschreibbare Text- und
 Dokumentfelder mit Tastaturfokus. Passwort-, Such-, Code-, Token-, Pfad- und
 andere technische Felder bleiben ausgeschlossen. Apps sind Opt-in: Ab Werk sind
 nur Codex und LearnHarness aktiv. Weitere Apps schaltest du unter „Aktiv in“ im
-Tray-Menü ein; die Auswahl steht als `enabledApps` in `settings.json`. Außerhalb von Codex bereitet die App nichts automatisch vor,
-Text wird nur nach dem Tastenkürzel an Codex gesendet.
+Tray-Menü ein; die Auswahl steht als `enabledApps` in `settings.json`. Mit „Codex-Korrekturen vorbereiten“ sendet die App
+den Entwurf in allen aktiven Apps außer LearnHarness nach einer Tipppause vorab
+an Codex; eingesetzt wird das Ergebnis erst nach dem Tastenkürzel.
 
 Unterstützt werden außerdem Startprompts, der Chat, Freitextfelder für
 Lernaufgaben und Side Questions in der Desktop-Version von LearnHarness 0.7.0.
