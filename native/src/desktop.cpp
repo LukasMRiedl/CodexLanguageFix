@@ -692,10 +692,10 @@ class Desktop {
     struct Color {
       double r, g, b;
     };
-    // Smoky blue body with a contrasting rim so the pen reads over any text.
-    const Color body = dark ? Color{158, 186, 216} : Color{63, 94, 128};
-    const Color rim = dark ? Color{24, 26, 31} : Color{255, 255, 255};
-    const Color lead = dark ? Color{238, 242, 247} : Color{28, 38, 52};
+    // Neutral grey body with a contrasting rim so the pen reads over any text.
+    const Color body = dark ? Color{184, 185, 190} : Color{107, 108, 114};
+    const Color rim = dark ? Color{24, 24, 26} : Color{255, 255, 255};
+    const Color lead = dark ? Color{238, 238, 240} : Color{48, 49, 54};
     const double s = size, margin = s * .1, root = std::sqrt(2.);
     const double length = (s - 2 * margin) * root, half = s * .15,
                  tip = length * .3, edge = std::max(1., s / 14.),
