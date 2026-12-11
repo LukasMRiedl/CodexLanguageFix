@@ -350,6 +350,9 @@ std::optional<Rect> overlay_placement(const Snapshot& snapshot, Rect screen, dou
 
 std::optional<Rect> pen_bounds(const Snapshot& snapshot, Rect caret, double scale) {
     if (caret.empty || caret.height <= 0 || scale <= 0) return std::nullopt;
+    // Nothing to correct yet in an empty or blank field.
+    if (std::all_of(snapshot.text.begin(), snapshot.text.end(), [](wchar_t c) { return iswspace(c) != 0; }))
+        return std::nullopt;
     const double x = caret.x + caret.width / 2, y = caret.y + caret.height / 2;
     const auto hit = [x, y](Rect r) {
         return !r.empty && x >= r.x && x < r.x + r.width && y >= r.y && y < r.y + r.height;

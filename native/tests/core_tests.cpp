@@ -169,6 +169,7 @@ int main() {
         check(!overlay_placement(inside_only, inside_only.bounds, 1), "unknown editor text bounds reject in-editor placement");
         inside_only.editor_text_bounds = std::vector<Rect>{};
         check(overlay_placement(inside_only, inside_only.bounds, 1).has_value(), "verified empty editor text bounds allow safe in-editor placement");
+        snapshot.text = L"Entwurf";
         const auto pen = pen_bounds(snapshot, rect(1000, 1440, 2, 40), 2);
         check(pen && *pen == rect(1004, 1438, 18, 18), "small pen sits at the upper right of the caret");
         check(pen_bounds(snapshot, rect(1000, 1440, 2, 8), 2)->width == 16, "pen keeps a legible minimum size");
@@ -177,6 +178,13 @@ int main() {
         covered.right_control = rect(990, 1440, 40, 40);
         check(!pen_bounds(covered, rect(1000, 1440, 2, 40), 2), "pen hidden for a caret in an editor control");
         check(!pen_bounds(snapshot, Rect{}, 2), "pen requires a caret");
+        auto blank = snapshot;
+        blank.text = L"";
+        check(!pen_bounds(blank, rect(1000, 1440, 2, 40), 2), "pen hidden in an empty field");
+        blank.text = L" \n\t ";
+        check(!pen_bounds(blank, rect(1000, 1440, 2, 40), 2), "pen hidden in a blank field");
+        blank.text = L"  a";
+        check(pen_bounds(blank, rect(1000, 1440, 2, 40), 2).has_value(), "pen shown once a character is typed");
         snapshot.runtime_id = {1, 2};
         check(same_editor(snapshot, snapshot), "same editor identity");
         auto other = snapshot;
