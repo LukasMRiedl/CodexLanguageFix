@@ -99,7 +99,9 @@ Rect rect(RECT r) {
   return {double(r.left), double(r.top), double(r.right - r.left),
           double(r.bottom - r.top), r.right <= r.left || r.bottom <= r.top};
 }
-enum class Host { other, codex, learn_harness, learn_harness_fork };
+// other: correction unavailable (unknown, own, or switched-off app).
+// general: any other app; it uses the Codex editing path with generic fields.
+enum class Host { other, general, codex, learn_harness, learn_harness_fork };
 
 bool is_learn_harness(Host host) {
   return host == Host::learn_harness || host == Host::learn_harness_fork;
@@ -142,17 +144,28 @@ const std::optional<LearnHarnessFork> &learn_harness_fork() {
   return configured;
 }
 
-Host editor_host(DWORD pid) {
+std::wstring lowercase(std::wstring s) {
+  std::transform(s.begin(), s.end(), s.begin(),
+                 [](wchar_t c) { return wchar_t(towlower(c)); });
+  return s;
+}
+
+std::wstring image_path(DWORD pid) {
   Handle p(OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid));
   if (!p.h)
-    return Host::other;
+    return {};
   std::wstring s(32768, L'\0');
   DWORD n = DWORD(s.size());
   if (!QueryFullProcessImageNameW(p.h, 0, s.data(), &n))
-    return Host::other;
+    return {};
   s.resize(n);
-  std::transform(s.begin(), s.end(), s.begin(),
-                 [](wchar_t c) { return wchar_t(towlower(c)); });
+  return s;
+}
+
+// Classifies a process by its lowercase image path, ignoring the app setting.
+Host host_kind(const std::wstring &s) {
+  if (s.empty())
+    return Host::other;
   auto k = s.find_last_of(L"\\/");
   const auto name = std::wstring_view(s).substr(k + 1);
   if (name == L"chatgpt.exe" &&
@@ -165,8 +178,15 @@ Host editor_host(DWORD pid) {
                                      -1, TRUE) == CSTR_EQUAL)
       return Host::learn_harness_fork;
   }
-  if (name != L"learnharness.exe")
+  static const auto own_path = [] {
+    std::wstring path(32768, L'\0');
+    path.resize(GetModuleFileNameW(nullptr, path.data(), DWORD(path.size())));
+    return lowercase(path);
+  }();
+  if (s == own_path)
     return Host::other;
+  if (name != L"learnharness.exe")
+    return Host::general;
   static const auto installed_path = [] {
     PWSTR raw{};
     const auto result = SHGetKnownFolderPath(FOLDERID_LocalAppData, 0, nullptr, &raw);
@@ -178,7 +198,42 @@ Host editor_host(DWORD pid) {
                    [](wchar_t c) { return wchar_t(towlower(c)); });
     return path;
   }();
-  return s == installed_path ? Host::learn_harness : Host::other;
+  return s == installed_path ? Host::learn_harness : Host::general;
+}
+
+std::string app_key(Host host, const std::wstring &path) {
+  if (host == Host::codex)
+    return "codex";
+  if (is_learn_harness(host))
+    return "learnharness";
+  return utf8(path.substr(path.find_last_of(L"\\/") + 1));
+}
+
+// The tray menu writes the switched-off apps to the settings file; reread it
+// only when the file changes.
+bool app_disabled(const std::string &key) {
+  static std::mutex gate;
+  static std::filesystem::file_time_type stamp{};
+  static std::vector<std::string> disabled;
+  static const auto file =
+      std::filesystem::path(application_directory()) / L"settings.json";
+  std::lock_guard lock(gate);
+  std::error_code error;
+  const auto changed = std::filesystem::last_write_time(file, error);
+  if (error)
+    disabled.clear();
+  else if (changed != stamp) {
+    stamp = changed;
+    disabled = load_settings().disabled_apps;
+  }
+  return std::find(disabled.begin(), disabled.end(), key) != disabled.end();
+}
+
+Host editor_host(DWORD pid) {
+  const auto path = lowercase(image_path(pid));
+  const auto host = host_kind(path);
+  return host == Host::other || app_disabled(app_key(host, path)) ? Host::other
+                                                                   : host;
 }
 json jr(Rect r) { return {r.x, r.y, r.width, r.height, r.empty}; }
 Rect rj(const json &j) { return {j.at(0), j.at(1), j.at(2), j.at(3), j.at(4)}; }
@@ -553,7 +608,10 @@ class Accessor {
                e->GetCurrentPatternAs(UIA_TextPatternId, IID_PPV_ARGS(&p))) &&
            p;
   }
-  bool natural(IUIAutomationElement *e, const std::wstring &caption = L"") {
+  // A prose field: never technical; in Codex also one of the known editors.
+  // With any_field set, every field that is not technical counts.
+  bool natural(IUIAutomationElement *e, const std::wstring &caption = L"",
+               bool any_field = false) {
     auto id = normalized(property(e, UIA_AutomationIdPropertyId));
     auto name = normalized(property(e, UIA_NamePropertyId));
     auto label = normalized(caption);
@@ -661,6 +719,8 @@ class Accessor {
         token.clear();
       }
     }
+    if (any_field)
+      return true;
     if (id == L"artifact-feedback-details" ||
         id == L"chatgpt-custom-instructions" ||
         id == L"chatgpt-personalization-more-about-you")
@@ -737,6 +797,10 @@ class Accessor {
     }
     if (learn_harness)
       return false;
+    if (host == Host::general)
+      return (shape(e) || control_type == UIA_EditControlTypeId ||
+              control_type == UIA_DocumentControlTypeId) &&
+             natural(e, L"", true);
     if (shape(e))
       return true;
     if (control_type != UIA_EditControlTypeId)
@@ -1939,6 +2003,8 @@ public:
       s.host_window = reinterpret_cast<uint64_t>(hwnd);
       if (is_learn_harness(host))
         s.host = "LearnHarness";
+      else if (host == Host::general)
+        s.host = "App";
       s.runtime_id = rid(e.Get());
       s.text = read(e.Get());
       if (s.text.size() > max_draft_length)
@@ -2214,6 +2280,44 @@ public:
   }
 };
 } // namespace
+std::optional<AppIdentity> app_identity(uint32_t pid) {
+  const auto path = image_path(pid);
+  const auto lower = lowercase(path);
+  const auto host = host_kind(lower);
+  if (host == Host::other)
+    return {};
+  AppIdentity app{app_key(host, lower), {}};
+  if (host == Host::codex)
+    app.name = L"Codex";
+  else if (is_learn_harness(host))
+    app.name = L"LearnHarness";
+  else {
+    // Prefer the product's own description, e.g. "Google Chrome".
+    DWORD ignored{};
+    std::vector<BYTE> info(GetFileVersionInfoSizeW(path.c_str(), &ignored));
+    struct Translation {
+      WORD language, codepage;
+    } *translation{};
+    UINT size{};
+    wchar_t *text{};
+    if (!info.empty() &&
+        GetFileVersionInfoW(path.c_str(), 0, DWORD(info.size()), info.data()) &&
+        VerQueryValueW(info.data(), L"\\VarFileInfo\\Translation",
+                       reinterpret_cast<void **>(&translation), &size) &&
+        size >= sizeof(Translation)) {
+      wchar_t query[64];
+      swprintf_s(query, L"\\StringFileInfo\\%04x%04x\\FileDescription",
+                 translation->language, translation->codepage);
+      if (VerQueryValueW(info.data(), query, reinterpret_cast<void **>(&text),
+                         &size) &&
+          size > 1)
+        app.name = text;
+    }
+    if (app.name.empty())
+      app.name = std::filesystem::path(path).stem().wstring();
+  }
+  return app;
+}
 int run_composer_worker(uint32_t parent_id) {
   Handle parent(OpenProcess(SYNCHRONIZE, FALSE, parent_id));
   if (!parent.h)

@@ -39,13 +39,14 @@ enum class Property : std::size_t {
     shortcut_modifiers,
     shortcut_virtual_key,
     correction_provider,
+    disabled_apps,
     count
 };
 
 constexpr std::array<std::wstring_view, static_cast<std::size_t>(Property::count)> property_names{
     L"settingsVersion", L"enabled", L"startWithWindows", L"prepareLunaCorrections",
     L"firstRunNoticeShown", L"language", L"shortcutModifiers", L"shortcutVirtualKey",
-    L"correctionProvider"
+    L"correctionProvider", L"disabledApps"
 };
 
 struct CapturedProperties {
@@ -136,6 +137,14 @@ void read_value(const CapturedProperties& properties, Property property, T& dest
         } else {
             throw nlohmann::json::type_error::create(302, "expected string", value);
         }
+    } else if constexpr (std::is_same_v<T, std::vector<std::string>>) {
+        if (!value->is_array()) throw nlohmann::json::type_error::create(302, "expected array", value);
+        std::vector<std::string> items;
+        for (const auto& item : *value) {
+            if (!item.is_string()) throw nlohmann::json::type_error::create(302, "expected string", value);
+            items.push_back(item.get<std::string>());
+        }
+        destination = std::move(items);
     }
 }
 
@@ -169,6 +178,9 @@ bool invalid_for_deserializer(Property property, const ordered_json& value) {
             break;
         case Property::shortcut_virtual_key:
             read_value(captured, property, probe.shortcut_vk);
+            break;
+        case Property::disabled_apps:
+            read_value(captured, property, probe.disabled_apps);
             break;
         case Property::correction_provider:
         case Property::count:
@@ -292,8 +304,12 @@ Settings parse_settings_json(std::string_view json_bytes) {
                 capture_property(parsed);
             } else if (event == ordered_json::parse_event_t::object_start) {
                 capture_property(ordered_json::object());
-            } else if (event == ordered_json::parse_event_t::array_start) {
+            } else if (event == ordered_json::parse_event_t::array_start
+                && *pending_property != Property::disabled_apps) {
                 capture_property(ordered_json::array());
+            } else if (event == ordered_json::parse_event_t::array_end) {
+                // The app list is read whole, once its closing bracket is parsed.
+                capture_property(parsed);
             }
         }
         return true;
@@ -310,6 +326,7 @@ Settings parse_settings_json(std::string_view json_bytes) {
         read_value(properties, Property::language, settings.language);
         read_value(properties, Property::shortcut_modifiers, settings.shortcut_modifiers);
         read_value(properties, Property::shortcut_virtual_key, settings.shortcut_vk);
+        read_value(properties, Property::disabled_apps, settings.disabled_apps);
         if (!preserve_prepare_choice(properties)) settings.prepare = false;
         if (!valid_shortcut(settings)) {
             settings.shortcut_modifiers = 3;
@@ -369,6 +386,7 @@ void save_settings(const Settings& settings) {
         root["language"] = settings.language;
         root["shortcutModifiers"] = settings.shortcut_modifiers;
         root["shortcutVirtualKey"] = settings.shortcut_vk;
+        root["disabledApps"] = settings.disabled_apps;
         const auto path = directory / L"settings.json";
         auto temporary = path;
         temporary += L".tmp";

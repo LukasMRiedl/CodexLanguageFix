@@ -4,11 +4,18 @@ Dieser Entwicklungszweig portiert den Codex-only-Referenzstand 1.5.4 nach C++20.
 Das Produkt besteht aus einer Win32-EXE. Ihr Modus `--composer-worker <PID>` führt
 UI Automation isoliert auf einem MTA-Thread aus. Der offizielle Codex App Server
 bleibt ein eigener Kindprozess und verwendet die vorhandene Codex-Anmeldung.
-Browser und allgemeine Windows-Textfelder sind deaktiviert.
+Ab 2.2.0 funktioniert die Korrektur in Textfeldern aller Apps, auch in Browsern.
+Grundlage ist die Codex-Erkennung: beschreibbare Text- und Dokumentfelder mit
+Tastaturfokus. Passwort-, Such-, Code-, Token-, Pfad- und andere technische
+Felder bleiben ausgeschlossen. Unter „Aktiv in“ im Tray-Menü lässt sich die
+Korrektur je App ein- und ausschalten; die Auswahl steht als `disabledApps` in
+`settings.json`. Außerhalb von Codex bereitet die App nichts automatisch vor,
+Text wird nur nach dem Tastenkürzel an Codex gesendet.
 
 Unterstützt werden außerdem Startprompts, der Chat, Freitextfelder für
 Lernaufgaben und Side Questions in der Desktop-Version von LearnHarness 0.7.0.
-Die Korrektur funktioniert über die Aa-Schaltfläche oder das eingestellte
+Ab 2.2.0 zeigt ein kleiner Stift am Textzeiger, dass die Korrektur für das
+fokussierte Feld bereit ist. Ausgelöst wird sie über das eingestellte
 Tastenkürzel. Sie verwendet wie in Codex die bestehende Codex-Anmeldung.
 In LearnHarness werden Korrekturen ausschließlich manuell ausgelöst. Enthält
 das Eingabefeld einen eingebetteten Datei- oder Ordneranhang oder ein Zitat,

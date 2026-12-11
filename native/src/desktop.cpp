@@ -7,6 +7,7 @@
 #include <Windows.h>
 
 #include <Objbase.h>
+#include <oleacc.h>
 
 #include <CommCtrl.h>
 #include <Shellapi.h>
@@ -23,13 +24,14 @@
 namespace clf {
 namespace {
 constexpr UINT changed_message = WM_APP + 1, tray_message = WM_APP + 2,
-               event_message = WM_APP + 3;
-constexpr UINT_PTR poll_timer = 1, event_timer = 2, animation_timer = 3;
-constexpr int correct_id = 100, undo_id = 101, enabled_id = 110,
+               event_message = WM_APP + 3, caret_message = WM_APP + 4;
+constexpr UINT_PTR poll_timer = 1, event_timer = 2;
+constexpr int undo_id = 101, enabled_id = 110,
               autostart_id = 111, prepare_id = 112, connect_id = 113,
               test_id = 114, settings_id = 115, exit_id = 116, auto_id = 120,
               german_id = 121, english_id = 122, record_id = 130,
-              restore_id = 131;
+              restore_id = 131, apps_first_id = 300;
+constexpr size_t apps_max = 200;
 constexpr wchar_t main_class[] = L"CodexLanguageFix.Native",
                   overlay_class[] = L"CodexLanguageFix.Overlay",
                   settings_class[] = L"CodexLanguageFix.Settings";
@@ -78,22 +80,26 @@ std::wstring shortcut(UINT m, UINT k) {
 }
 class Desktop {
   HINSTANCE instance = GetModuleHandleW(nullptr);
-  HWND main{}, overlay{}, status{}, correct{}, undo{}, statusLabel{},
-      settingsWindow{}, shortcutBox{}, settingsStatus{}, inlineLabel{},
-      record{}, restore{}, save{}, cancel{};
-  HFONT font{}, smallFont{}, statusFont{};
+  HWND main{}, pen{}, status{}, undo{}, statusLabel{}, settingsWindow{},
+      shortcutBox{}, settingsStatus{}, inlineLabel{}, record{}, restore{},
+      save{}, cancel{};
+  HFONT font{}, statusFont{};
   UINT fontDpi{}, themeDpi{};
   HWND tooltip{};
-  std::wstring correctTip, undoTip;
+  std::wstring undoTip;
   bool shortcutFailureReported{};
   HBRUSH surface{}, hoverSurface{}, pressedSurface{}, borderSurface{};
-  HPEN primaryPen{}, secondaryPen{}, accentPen{};
-  int overlayRegionWidth{}, overlayRegionHeight{}, overlayRegionRadius{};
+  HPEN primaryPen{}, accentPen{};
   int statusRegionWidth{}, statusRegionHeight{}, statusRegionRadius{};
   bool dark = true, hotkeyRegistered{}, capturing{}, focusPending{},
        layoutPending{};
+  // Pen indicator beside the caret: cached bitmap and a queued caret refresh.
+  HBITMAP penBitmap{};
+  int penSize{};
+  bool penDark{};
+  bool caretPending{};
   std::atomic_bool shuttingDown{};
-  UINT taskbarCreated{}, animation{}, draftModifiers{}, draftKey{};
+  UINT taskbarCreated{}, draftModifiers{}, draftKey{};
   std::vector<HWINEVENTHOOK> hooks;
   Settings settings;
   std::unique_ptr<ComposerClient> composer;
@@ -103,12 +109,13 @@ class Desktop {
   NOTIFYICONDATAW tray{sizeof(tray)};
   std::wstring currentInline;
   std::vector<HWND> settingsLabels;
+  std::vector<AppIdentity> menuApps;
   static Desktop *active;
   int px(int n, UINT dpi = 0) const {
     return MulDiv(
         n,
         int(dpi ? dpi
-                : GetDpiForWindow(settingsWindow ? settingsWindow : overlay)),
+                : GetDpiForWindow(settingsWindow ? settingsWindow : status)),
         96);
   }
   static LRESULT CALLBACK procedure(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
@@ -169,9 +176,17 @@ class Desktop {
   static void CALLBACK event(HWINEVENTHOOK, DWORD id, HWND hwnd, LONG object,
                              LONG, DWORD, DWORD) {
     auto self = active;
-    if (!self || self->shuttingDown || object == OBJID_CARET ||
-        object == OBJID_CURSOR)
+    if (!self || self->shuttingDown || object == OBJID_CURSOR)
       return;
+    if (object == OBJID_CARET) {
+      // Coalesce caret moves; the caret is read outside this callback.
+      if (!self->caretPending &&
+          (self->pen_ready() || IsWindowVisible(self->pen))) {
+        self->caretPending = true;
+        PostMessageW(self->main, caret_message, 0, 0);
+      }
+      return;
+    }
     if (id != EVENT_SYSTEM_FOREGROUND && hwnd) {
       DWORD pid{};
       GetWindowThreadProcessId(hwnd, &pid);
@@ -216,44 +231,33 @@ class Desktop {
     return h;
   }
   void fonts(UINT dpi) {
-    if (fontDpi == dpi && font && smallFont && statusFont)
+    if (fontDpi == dpi && font && statusFont)
       return;
     auto nextFont = CreateFontW(-MulDiv(14, int(dpi), 96), 0, 0, 0, FW_NORMAL,
                                 FALSE, FALSE, FALSE, DEFAULT_CHARSET,
                                 OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
                                 CLEARTYPE_QUALITY, DEFAULT_PITCH, L"Segoe UI");
-    auto nextSmall = CreateFontW(
-        -MulDiv(11, int(dpi), 96), 0, 0, 0, FW_SEMIBOLD, FALSE, FALSE, FALSE,
-        DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
-        CLEARTYPE_QUALITY, DEFAULT_PITCH, L"Segoe UI");
     auto nextStatus = CreateFontW(
         -MulDiv(10, int(dpi), 96), 0, 0, 0, FW_MEDIUM, FALSE, FALSE, FALSE,
         DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
         CLEARTYPE_QUALITY, DEFAULT_PITCH, L"Segoe UI");
-    if (!nextFont || !nextSmall || !nextStatus) {
+    if (!nextFont || !nextStatus) {
       if (nextFont)
         DeleteObject(nextFont);
-      if (nextSmall)
-        DeleteObject(nextSmall);
       if (nextStatus)
         DeleteObject(nextStatus);
       return;
     }
-    auto previous = font, previousSmall = smallFont,
-         previousStatus = statusFont;
+    auto previous = font, previousStatus = statusFont;
     font = nextFont;
-    smallFont = nextSmall;
     statusFont = nextStatus;
     fontDpi = dpi;
-    for (auto h : {correct, undo, shortcutBox, settingsStatus, inlineLabel,
-                   record, restore, save, cancel})
+    for (auto h : {shortcutBox, settingsStatus, inlineLabel, record, restore,
+                   save, cancel})
       if (h)
         SendMessageW(h, WM_SETFONT, reinterpret_cast<WPARAM>(font), TRUE);
     for (auto h : settingsLabels)
       SendMessageW(h, WM_SETFONT, reinterpret_cast<WPARAM>(font), TRUE);
-    if (correct)
-      SendMessageW(correct, WM_SETFONT, reinterpret_cast<WPARAM>(smallFont),
-                   TRUE);
     if (undo)
       SendMessageW(undo, WM_SETFONT, reinterpret_cast<WPARAM>(statusFont),
                    TRUE);
@@ -262,8 +266,6 @@ class Desktop {
                    reinterpret_cast<WPARAM>(statusFont), TRUE);
     if (previous)
       DeleteObject(previous);
-    if (previousSmall)
-      DeleteObject(previousSmall);
     if (previousStatus)
       DeleteObject(previousStatus);
   }
@@ -330,7 +332,7 @@ class Desktop {
   int text_width(const std::wstring &text, HFONT typeface) {
     if (text.empty())
       return 0;
-    HWND owner = overlay ? overlay : status;
+    HWND owner = status;
     HDC dc = GetDC(owner);
     if (!dc)
       return 0;
@@ -399,24 +401,13 @@ class Desktop {
         return;
       TOOLINFOW info{sizeof(info)};
       info.uFlags = TTF_IDISHWND | TTF_SUBCLASS;
-      info.hwnd = overlay;
-      info.uId = reinterpret_cast<UINT_PTR>(correct);
-      info.lpszText = const_cast<wchar_t *>(L"");
-      SendMessageW(tooltip, TTM_ADDTOOLW, 0, reinterpret_cast<LPARAM>(&info));
       info.hwnd = status;
       info.uId = reinterpret_cast<UINT_PTR>(undo);
+      info.lpszText = const_cast<wchar_t *>(L"");
       SendMessageW(tooltip, TTM_ADDTOOLW, 0, reinterpret_cast<LPARAM>(&info));
     }
-    correctTip = translate(
-        "CorrectTooltip",
-        {shortcut(settings.shortcut_modifiers, settings.shortcut_vk)});
     undoTip = translate("UndoTooltip");
     TOOLINFOW info{sizeof(info)};
-    info.hwnd = overlay;
-    info.uId = reinterpret_cast<UINT_PTR>(correct);
-    info.lpszText = correctTip.data();
-    SendMessageW(tooltip, TTM_UPDATETIPTEXTW, 0,
-                 reinterpret_cast<LPARAM>(&info));
     info.hwnd = status;
     info.uId = reinterpret_cast<UINT_PTR>(undo);
     info.lpszText = undoTip.data();
@@ -505,6 +496,17 @@ class Desktop {
                   translate(key).c_str());
     AppendMenuW(menu, MF_POPUP, reinterpret_cast<UINT_PTR>(language),
                 translate("Language").c_str());
+    HMENU apps = CreatePopupMenu();
+    menuApps = known_apps();
+    for (size_t i = 0; i < menuApps.size(); ++i) {
+      bool off = std::find(settings.disabled_apps.begin(),
+                           settings.disabled_apps.end(),
+                           menuApps[i].key) != settings.disabled_apps.end();
+      AppendMenuW(apps, MF_STRING | (off ? 0 : MF_CHECKED),
+                  apps_first_id + i, menuApps[i].name.c_str());
+    }
+    AppendMenuW(menu, MF_POPUP, reinterpret_cast<UINT_PTR>(apps),
+                translate("ActiveApps").c_str());
     item(settings_id, "Settings");
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
     item(exit_id, "Exit");
@@ -518,9 +520,56 @@ class Desktop {
     if (id)
       command(id);
   }
+  // Codex and LearnHarness, every app with a visible window, and switched-off
+  // apps that are not running, in that order.
+  std::vector<AppIdentity> known_apps() {
+    std::vector<AppIdentity> found;
+    EnumWindows(
+        [](HWND window, LPARAM state) -> BOOL {
+          auto &list = *reinterpret_cast<std::vector<AppIdentity> *>(state);
+          if (!IsWindowVisible(window) || GetWindow(window, GW_OWNER) ||
+              (GetWindowLongPtrW(window, GWL_EXSTYLE) & WS_EX_TOOLWINDOW) ||
+              !GetWindowTextLengthW(window))
+            return TRUE;
+          DWORD pid{};
+          GetWindowThreadProcessId(window, &pid);
+          if (auto app = app_identity(pid))
+            if (std::none_of(list.begin(), list.end(),
+                             [&](auto &a) { return a.key == app->key; }))
+              list.push_back(std::move(*app));
+          return TRUE;
+        },
+        reinterpret_cast<LPARAM>(&found));
+    std::sort(found.begin(), found.end(), [](auto &a, auto &b) {
+      return CompareStringEx(LOCALE_NAME_USER_DEFAULT, NORM_IGNORECASE,
+                             a.name.c_str(), -1, b.name.c_str(), -1, nullptr,
+                             nullptr, 0) == CSTR_LESS_THAN;
+    });
+    std::vector<AppIdentity> apps{{"codex", L"Codex"},
+                                  {"learnharness", L"LearnHarness"}};
+    for (auto &app : found)
+      if (app.key != "codex" && app.key != "learnharness")
+        apps.push_back(std::move(app));
+    for (auto &key : settings.disabled_apps)
+      if (std::none_of(apps.begin(), apps.end(),
+                       [&](auto &a) { return a.key == key; }))
+        apps.push_back({key, utf16(key)});
+    if (apps.size() > apps_max)
+      apps.resize(apps_max);
+    return apps;
+  }
   void command(UINT id) {
-    if (id == correct_id) {
-      controller->correct();
+    if (id >= apps_first_id && id < apps_first_id + menuApps.size()) {
+      auto candidate = settings;
+      auto &off = candidate.disabled_apps;
+      const auto &key = menuApps[id - apps_first_id].key;
+      auto at = std::find(off.begin(), off.end(), key);
+      if (at == off.end())
+        off.push_back(key);
+      else
+        off.erase(at);
+      persist(candidate);
+      controller->changed(true, true);
       return;
     }
     if (id == undo_id) {
@@ -590,7 +639,6 @@ class Desktop {
     COLORREF pressed = value ? RGB(68, 68, 70) : RGB(232, 233, 235);
     COLORREF border = value ? RGB(75, 75, 77) : RGB(231, 232, 235);
     COLORREF primary = value ? RGB(233, 233, 238) : RGB(48, 49, 54);
-    COLORREF secondary = value ? RGB(184, 185, 190) : RGB(107, 108, 114);
     COLORREF accent = value ? RGB(120, 191, 169) : RGB(24, 120, 95);
     int stroke = std::max(1, MulDiv(1, int(fontDpi), 96));
     HBRUSH nextSurface = CreateSolidBrush(background);
@@ -598,13 +646,12 @@ class Desktop {
     HBRUSH nextPressed = CreateSolidBrush(pressed);
     HBRUSH nextBorder = CreateSolidBrush(border);
     HPEN nextPrimary = CreatePen(PS_SOLID, stroke, primary);
-    HPEN nextSecondary = CreatePen(PS_SOLID, stroke, secondary);
     HPEN nextAccent = CreatePen(PS_SOLID, stroke, accent);
     if (!nextSurface || !nextHover || !nextPressed || !nextBorder ||
-        !nextPrimary || !nextSecondary || !nextAccent) {
-      for (HGDIOBJ object : std::array<HGDIOBJ, 7>{
-               nextSurface, nextHover, nextPressed, nextBorder, nextPrimary,
-               nextSecondary, nextAccent})
+        !nextPrimary || !nextAccent) {
+      for (HGDIOBJ object : std::array<HGDIOBJ, 6>{nextSurface, nextHover,
+                                                    nextPressed, nextBorder,
+                                                    nextPrimary, nextAccent})
         if (object)
           DeleteObject(object);
       return;
@@ -615,24 +662,151 @@ class Desktop {
     auto previousPressed = pressedSurface;
     auto previousBorder = borderSurface;
     auto previousPrimary = primaryPen;
-    auto previousSecondary = secondaryPen;
     auto previousAccent = accentPen;
     surface = nextSurface;
     hoverSurface = nextHover;
     pressedSurface = nextPressed;
     borderSurface = nextBorder;
     primaryPen = nextPrimary;
-    secondaryPen = nextSecondary;
     accentPen = nextAccent;
     dark = value;
     themeDpi = fontDpi;
-    for (HGDIOBJ object : std::array<HGDIOBJ, 7>{
+    for (HGDIOBJ object : std::array<HGDIOBJ, 6>{
              previousSurface, previousHover, previousPressed, previousBorder,
-             previousPrimary, previousSecondary, previousAccent})
+             previousPrimary, previousAccent})
       if (object)
         DeleteObject(object);
-    InvalidateRect(overlay, nullptr, TRUE);
     InvalidateRect(status, nullptr, TRUE);
+  }
+  // Draws the anti-aliased pen (tip bottom-left) into a premultiplied bitmap.
+  bool pen_bitmap(int size) {
+    if (penBitmap && penSize == size && penDark == dark)
+      return true;
+    BITMAPINFO format{};
+    format.bmiHeader = {sizeof(BITMAPINFOHEADER), size, -size, 1, 32, BI_RGB};
+    void *bits{};
+    HBITMAP bitmap =
+        CreateDIBSection(nullptr, &format, DIB_RGB_COLORS, &bits, nullptr, 0);
+    if (!bitmap)
+      return false;
+    struct Color {
+      double r, g, b;
+    };
+    // Smoky blue body with a contrasting rim so the pen reads over any text.
+    const Color body = dark ? Color{158, 186, 216} : Color{63, 94, 128};
+    const Color rim = dark ? Color{24, 26, 31} : Color{255, 255, 255};
+    const Color lead = dark ? Color{238, 242, 247} : Color{28, 38, 52};
+    const double s = size, margin = s * .1, root = std::sqrt(2.);
+    const double length = (s - 2 * margin) * root, half = s * .15,
+                 tip = length * .3, edge = std::max(1., s / 14.),
+                 band = length * .74;
+    auto pixels = static_cast<uint32_t *>(bits);
+    constexpr int grid = 4;
+    for (int y = 0; y < size; ++y)
+      for (int x = 0; x < size; ++x) {
+        double a = 0, r = 0, g = 0, b = 0;
+        for (int sy = 0; sy < grid; ++sy)
+          for (int sx = 0; sx < grid; ++sx) {
+            double dx = x + (sx + .5) / grid - margin,
+                   dy = y + (sy + .5) / grid - (s - margin);
+            double u = (dx - dy) / root, v = std::abs(dx + dy) / root;
+            auto width = [&](double at) {
+              return half * std::clamp(at / tip, 0., 1.);
+            };
+            const Color *c = nullptr;
+            if (u >= 0 && u <= length && v <= width(u))
+              c = u < tip * .42                    ? &lead
+                  : u >= band && u <= band + edge ? &rim
+                                                   : &body;
+            else if (u >= -edge * 1.4 && u <= length + edge &&
+                     v <= width(u + edge * 1.4) + edge)
+              c = &rim;
+            if (c) {
+              a += 1;
+              r += c->r;
+              g += c->g;
+              b += c->b;
+            }
+          }
+        constexpr double samples = grid * grid;
+        pixels[y * size + x] =
+            uint32_t(std::lround(a / samples * 255)) << 24 |
+            uint32_t(std::lround(r / samples)) << 16 |
+            uint32_t(std::lround(g / samples)) << 8 |
+            uint32_t(std::lround(b / samples));
+      }
+    if (penBitmap)
+      DeleteObject(penBitmap);
+    penBitmap = bitmap;
+    penSize = size;
+    penDark = dark;
+    return true;
+  }
+  bool pen_ready() const {
+    return hotkeyRegistered && settings.enabled && !settingsWindow &&
+           state.snapshot && !state.busy;
+  }
+  // Screen bounds of the host's text caret. Chromium and Electron expose a
+  // system caret for magnifiers through MSAA; classic controls have one anyway.
+  std::optional<Rect> caret() {
+    HWND host = reinterpret_cast<HWND>(state.snapshot->host_window);
+    if (!host || GetAncestor(GetForegroundWindow(), GA_ROOT) !=
+                     GetAncestor(host, GA_ROOT))
+      return std::nullopt;
+    GUITHREADINFO gui{sizeof(gui)};
+    HWND window = host;
+    if (GetGUIThreadInfo(GetWindowThreadProcessId(host, nullptr), &gui))
+      window = gui.hwndCaret   ? gui.hwndCaret
+               : gui.hwndFocus ? gui.hwndFocus
+                               : host;
+    IAccessible *object{};
+    if (FAILED(AccessibleObjectFromWindow(window, DWORD(OBJID_CARET),
+                                          IID_IAccessible,
+                                          reinterpret_cast<void **>(&object))) ||
+        !object)
+      return std::nullopt;
+    VARIANT self{};
+    self.vt = VT_I4;
+    self.lVal = CHILDID_SELF;
+    VARIANT flags{};
+    long left{}, top{}, width{}, height{};
+    bool shown = SUCCEEDED(object->get_accState(self, &flags)) &&
+                 flags.vt == VT_I4 && !(flags.lVal & STATE_SYSTEM_INVISIBLE);
+    bool located = shown && SUCCEEDED(object->accLocation(&left, &top, &width,
+                                                          &height, self));
+    object->Release();
+    if (!located || height <= 0)
+      return std::nullopt;
+    return Rect{double(left), double(top), double(width), double(height)};
+  }
+  // Shows the pen beside the blinking caret while the shortcut can correct
+  // the focused editor.
+  void follow_caret() {
+    caretPending = false;
+    std::optional<Rect> box;
+    if (pen_ready())
+      if (auto bounds = caret())
+        box = pen_bounds(*state.snapshot, *bounds,
+                         GetDpiForWindow(status) / 96.);
+    if (!box || !pen_bitmap(int(box->width))) {
+      if (IsWindowVisible(pen))
+        ShowWindow(pen, SW_HIDE);
+      return;
+    }
+    HDC screen = GetDC(nullptr), memory = CreateCompatibleDC(screen);
+    auto previous = SelectObject(memory, penBitmap);
+    POINT target{LONG(box->x), LONG(box->y)}, origin{};
+    SIZE extent{penSize, penSize};
+    BLENDFUNCTION blend{AC_SRC_OVER, 0, 255, AC_SRC_ALPHA};
+    UpdateLayeredWindow(pen, screen, &target, &extent, memory, &origin, 0,
+                        &blend, ULW_ALPHA);
+    if (previous && previous != HGDI_ERROR)
+      SelectObject(memory, previous);
+    DeleteDC(memory);
+    ReleaseDC(nullptr, screen);
+    if (!IsWindowVisible(pen))
+      SetWindowPos(pen, HWND_TOPMOST, 0, 0, 0, 0,
+                   SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
   }
   bool status_safe(Rect candidate, const Snapshot &s, Rect screen) {
     if (!contains(screen, candidate))
@@ -671,7 +845,7 @@ class Desktop {
                                          ? translate("NoStatus").c_str()
                                          : state.last_status.c_str());
     if (settingsWindow || !settings.enabled || !state.snapshot) {
-      ShowWindow(overlay, SW_HIDE);
+      follow_caret();
       ShowWindow(status, SW_HIDE);
       return;
     }
@@ -681,48 +855,32 @@ class Desktop {
     HMONITOR monitor = MonitorFromPoint(center, MONITOR_DEFAULTTONEAREST);
     MONITORINFO info{sizeof(info)};
     if (!GetMonitorInfoW(monitor, &info)) {
-      ShowWindow(overlay, SW_HIDE);
+      follow_caret();
       ShowWindow(status, SW_HIDE);
       return;
     }
-    if (MonitorFromWindow(overlay, MONITOR_DEFAULTTONEAREST) != monitor) {
-      ShowWindow(overlay, SW_HIDE);
-      SetWindowPos(overlay, nullptr, center.x, center.y, 0, 0,
+    if (MonitorFromWindow(status, MONITOR_DEFAULTTONEAREST) != monitor) {
+      ShowWindow(status, SW_HIDE);
+      SetWindowPos(status, nullptr, center.x, center.y, 0, 0,
                    SWP_NOACTIVATE | SWP_NOSIZE | SWP_NOZORDER);
     }
-    UINT dpi = GetDpiForWindow(overlay);
+    UINT dpi = GetDpiForWindow(status);
     fonts(dpi);
     tooltips();
+    theme(s.bounds);
+    follow_caret();
     double scale = dpi / 96.;
     Rect screen{double(info.rcWork.left), double(info.rcWork.top),
                 double(info.rcWork.right - info.rcWork.left),
                 double(info.rcWork.bottom - info.rcWork.top), false};
+    // A free spot beside the editor controls anchors the status bar.
     auto placement = overlay_placement(s, screen, scale);
     if (!placement) {
-      ShowWindow(overlay, SW_HIDE);
       ShowWindow(status, SW_HIDE);
       return;
     }
-    theme(s.bounds);
     auto r = *placement;
-    SetWindowPos(overlay, HWND_TOPMOST, int(std::round(r.x)),
-                 int(std::round(r.y)), int(std::round(r.width)),
-                 int(std::round(r.height)), SWP_NOACTIVATE | SWP_SHOWWINDOW);
-    int overlayWidth = int(std::round(r.width));
-    int overlayHeight = int(std::round(r.height));
-    round_window(overlay, overlayWidth, overlayHeight, px(8, dpi),
-                 overlayRegionWidth, overlayRegionHeight,
-                 overlayRegionRadius);
-    MoveWindow(correct, 0, 0, int(std::round(r.width)),
-               int(std::round(r.height)), TRUE);
-    EnableWindow(correct, !state.busy);
     EnableWindow(undo, !state.busy);
-    InvalidateRect(correct, nullptr, TRUE);
-    if (state.busy)
-      SetTimer(main, animation_timer, 40, nullptr);
-    else
-      KillTimer(main, animation_timer);
-    SetWindowTextW(correct, translate("CorrectAutomationName").c_str());
     const std::wstring undoLabel = translate("Undo");
     SetWindowTextW(undo, undoLabel.c_str());
     SetWindowTextW(statusLabel, state.message.c_str());
@@ -756,8 +914,10 @@ class Desktop {
       }
       int labelWidth = messageWidth + textRight;
       int gap = px(4, dpi);
-      for (Rect box : std::array<Rect, 4>{
-               {{r.x + r.width - width, r.y + r.height + gap, double(width),
+      for (Rect box : std::array<Rect, 5>{
+               {{r.x + r.width - width, r.y + (r.height - statusHeight) / 2,
+                 double(width), double(statusHeight), false},
+                {r.x + r.width - width, r.y + r.height + gap, double(width),
                  double(statusHeight),
                  false},
                 {r.x + r.width - width, r.y - gap - statusHeight,
@@ -767,7 +927,7 @@ class Desktop {
                  double(statusHeight), false},
                 {r.x - gap - width, r.y, double(width),
                  double(statusHeight), false}}}) {
-        if (!status_safe(box, s, screen) || intersects(box, r))
+        if (!status_safe(box, s, screen))
           continue;
         SetWindowPos(status, HWND_TOPMOST, int(std::round(box.x)),
                      int(std::round(box.y)), width, statusHeight,
@@ -799,53 +959,9 @@ class Desktop {
       primary = dark ? RGB(153, 154, 158) : RGB(135, 136, 141);
     SetBkMode(d->hDC, TRANSPARENT);
     SetTextColor(d->hDC, primary);
-    HFONT face = d->CtlID == correct_id ? smallFont : statusFont;
-    auto previous = SelectObject(d->hDC, face ? face : font);
+    auto previous = SelectObject(d->hDC, statusFont ? statusFont : font);
     RECT r = d->rcItem;
-    if (d->CtlID == correct_id) {
-      if ((hot || pressed) && fill != base)
-        rounded_fill(d->hDC, r, px(8), fill);
-      else
-        FillRect(d->hDC, &r, base);
-      if (state.busy) {
-        int size = std::min(r.right - r.left, r.bottom - r.top) * 2 / 3,
-            x = (r.right - size) / 2, y = (r.bottom - size) / 2;
-        HPEN pen = CreatePen(
-            PS_SOLID, std::max(1, px(2)), primary);
-        if (pen) {
-          auto old = SelectObject(d->hDC, pen);
-          double angle = animation * .22;
-          Arc(d->hDC, x, y, x + size, y + size,
-              x + size / 2 + int(std::cos(angle) * size),
-              y + size / 2 + int(std::sin(angle) * size),
-              x + size / 2 + int(std::cos(angle + 4.4) * size),
-              y + size / 2 + int(std::sin(angle + 4.4) * size));
-          if (old && old != HGDI_ERROR)
-            SelectObject(d->hDC, old);
-          DeleteObject(pen);
-        }
-      } else {
-        UINT dpi = GetDpiForWindow(overlay);
-        r.bottom -= px(4, dpi);
-        DrawTextW(d->hDC, L"Aa", 2, &r,
-                  DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
-        if (secondaryPen) {
-          auto old = SelectObject(d->hDC, secondaryPen);
-          int middle = (r.left + r.right) / 2;
-          int y = r.bottom - px(4, dpi);
-          std::array<POINT, 15> wave{};
-          for (int i = 0; i < int(wave.size()); ++i) {
-            int offset = i - int(wave.size() / 2);
-            wave[i] = {middle + MulDiv(offset, int(dpi), 96),
-                       y + int(std::round(std::sin(offset * .75) *
-                                          MulDiv(1, int(dpi), 96)))};
-          }
-          Polyline(d->hDC, wave.data(), int(wave.size()));
-          if (old && old != HGDI_ERROR)
-            SelectObject(d->hDC, old);
-        }
-      }
-    } else {
+    {
       FillRect(d->hDC, &r, base);
       if ((hot || pressed) && fill != base) {
         int inset = std::max(1, px(1));
@@ -925,7 +1041,7 @@ class Desktop {
     }
     controller->settings_open(true);
     set_hotkey(false);
-    ShowWindow(overlay, SW_HIDE);
+    ShowWindow(pen, SW_HIDE);
     ShowWindow(status, SW_HIDE);
     draftModifiers = settings.shortcut_modifiers;
     draftKey = settings.shortcut_vk;
@@ -1050,7 +1166,7 @@ class Desktop {
     SetWindowTextW(shortcutBox, shortcut(draftModifiers, draftKey).c_str());
   }
   LRESULT message(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
-    if (msg == WM_MOUSEACTIVATE && (hwnd == overlay || hwnd == status))
+    if (msg == WM_MOUSEACTIVATE && (hwnd == pen || hwnd == status))
       return MA_NOACTIVATE;
     if (msg == WM_DRAWITEM) {
       draw_button(reinterpret_cast<DRAWITEMSTRUCT *>(lp));
@@ -1062,19 +1178,17 @@ class Desktop {
       SetBkColor(dc, dark ? RGB(43, 43, 45) : RGB(255, 255, 255));
       return reinterpret_cast<LRESULT>(surface);
     }
-    if (msg == WM_ERASEBKGND && (hwnd == overlay || hwnd == status)) {
+    if (msg == WM_ERASEBKGND && hwnd == status) {
       RECT r{};
       GetClientRect(hwnd, &r);
       HDC dc = reinterpret_cast<HDC>(wp);
-      if (hwnd == status) {
-        rounded_surface(dc, r, std::max(1, statusRegionRadius), surface);
-        status_decorations(dc, r);
-      } else {
-        FillRect(dc, &r,
-                 surface ? surface : GetSysColorBrush(COLOR_WINDOW));
-      }
+      rounded_surface(dc, r, std::max(1, statusRegionRadius), surface);
+      status_decorations(dc, r);
       return 1;
     }
+    // The pen sizes itself from the caret; its DPI moves need no layout.
+    if (msg == WM_DPICHANGED && hwnd == pen)
+      return 0;
     if (msg == WM_DPICHANGED) {
       if (hwnd == settingsWindow) {
         auto r = reinterpret_cast<RECT *>(lp);
@@ -1132,6 +1246,9 @@ class Desktop {
       case changed_message:
         render();
         return 0;
+      case caret_message:
+        follow_caret();
+        return 0;
       case event_message:
         if (!layoutPending && !focusPending)
           SetTimer(main, event_timer, 50, nullptr);
@@ -1151,9 +1268,6 @@ class Desktop {
           KillTimer(main, event_timer);
           controller->changed(focusPending, layoutPending);
           focusPending = layoutPending = false;
-        } else if (wp == animation_timer) {
-          ++animation;
-          InvalidateRect(correct, nullptr, TRUE);
         }
         return 0;
       case WM_HOTKEY:
@@ -1179,7 +1293,7 @@ class Desktop {
         return 0;
       }
     }
-    if ((hwnd == overlay || hwnd == status) && msg == WM_COMMAND) {
+    if (hwnd == status && msg == WM_COMMAND) {
       command(LOWORD(wp));
       return 0;
     }
@@ -1195,7 +1309,6 @@ public:
     if (main) {
       KillTimer(main, poll_timer);
       KillTimer(main, event_timer);
-      KillTimer(main, animation_timer);
       UnregisterHotKey(main, 1);
     }
     controller.reset();
@@ -1210,19 +1323,17 @@ public:
       DestroyWindow(tooltip);
     if (status)
       DestroyWindow(status);
-    if (overlay)
-      DestroyWindow(overlay);
+    if (pen)
+      DestroyWindow(pen);
     if (main && IsWindow(main))
       DestroyWindow(main);
     if (font)
       DeleteObject(font);
-    if (smallFont)
-      DeleteObject(smallFont);
     if (statusFont)
       DeleteObject(statusFont);
     for (HGDIOBJ object : std::array<HGDIOBJ, 7>{
              surface, hoverSurface, pressedSurface, borderSurface, primaryPen,
-             secondaryPen, accentPen})
+             accentPen, penBitmap})
       if (object)
         DeleteObject(object);
   }
@@ -1272,28 +1383,24 @@ public:
                            0, 0, 0, 0, nullptr, nullptr, instance, this);
     if (!main)
       throw std::runtime_error("window_failed");
-    overlay =
-        CreateWindowExW(WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | WS_EX_TOPMOST,
-                        overlay_class, L"Codex Language Fix", WS_POPUP, 0, 0,
-                        30, 30, main, nullptr, instance, this);
+    // Click-through, never activated: the pen must not disturb text editing.
+    pen = CreateWindowExW(WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE |
+                              WS_EX_TOOLWINDOW | WS_EX_TOPMOST,
+                          overlay_class, L"Codex Language Fix pen", WS_POPUP, 0,
+                          0, 0, 0, main, nullptr, instance, this);
     status =
         CreateWindowExW(WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | WS_EX_TOPMOST,
                         overlay_class, L"Codex Language Fix status", WS_POPUP,
                         0, 0, 260, 26, main, nullptr, instance, this);
-    if (!overlay || !status)
+    if (!pen || !status)
       throw std::runtime_error("window_failed");
-    fonts(GetDpiForWindow(overlay));
-    correct = child(overlay, L"BUTTON", translate("CorrectAutomationName"),
-                    BS_OWNERDRAW, correct_id, 0, 0, 30, 30);
+    fonts(GetDpiForWindow(status));
     statusLabel =
         child(status, L"STATIC", L"", SS_LEFT | SS_CENTERIMAGE | SS_ENDELLIPSIS,
               0, 6, 0, 180, 26);
     undo = child(status, L"BUTTON", translate("Undo"), BS_OWNERDRAW, undo_id,
                  190, 0, 70, 26);
-    SetWindowSubclass(correct, no_focus_button, 1, 0);
     SetWindowSubclass(undo, no_focus_button, 1, 0);
-    SendMessageW(correct, WM_SETFONT, reinterpret_cast<WPARAM>(smallFont),
-                 TRUE);
     SendMessageW(undo, WM_SETFONT, reinterpret_cast<WPARAM>(statusFont), TRUE);
     SendMessageW(statusLabel, WM_SETFONT, reinterpret_cast<WPARAM>(statusFont),
                  TRUE);

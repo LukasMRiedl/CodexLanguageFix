@@ -348,6 +348,20 @@ std::optional<Rect> overlay_placement(const Snapshot& snapshot, Rect screen, dou
         snapshot.right_control, snapshot.placement_bounds, snapshot.editor_text_bounds);
 }
 
+std::optional<Rect> pen_bounds(const Snapshot& snapshot, Rect caret, double scale) {
+    if (caret.empty || caret.height <= 0 || scale <= 0) return std::nullopt;
+    const double x = caret.x + caret.width / 2, y = caret.y + caret.height / 2;
+    const auto hit = [x, y](Rect r) {
+        return !r.empty && x >= r.x && x < r.x + r.width && y >= r.y && y < r.y + r.height;
+    };
+    const Rect editor = snapshot.editor_bounds.value_or(snapshot.bounds);
+    if (!hit(editor) || (snapshot.right_control && hit(*snapshot.right_control)))
+        return std::nullopt;
+    // Slightly smaller than the line, vertically centred beside the caret; the tip points at it.
+    const double size = std::round(std::max(caret.height * .75, 10 * scale));
+    return Rect{std::round(caret.x + caret.width + 2 * scale), std::round(y - size / 2), size, size};
+}
+
 bool same_editor(const Snapshot& a, const Snapshot& b) {
     return a.host == b.host && a.process_id == b.process_id && a.host_window == b.host_window
         && !a.runtime_id.empty() && a.runtime_id == b.runtime_id;

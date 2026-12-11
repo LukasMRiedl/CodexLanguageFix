@@ -322,6 +322,19 @@ void test_parallel_process_pipe_isolation(const std::wstring& executable) {
     std::filesystem::remove_all(path_a, ignored);
     std::filesystem::remove_all(path_b, ignored);
 }
+
+void test_disabled_apps_setting() {
+    stage("disabled apps setting");
+    const auto parsed = clf::parse_settings_json(
+        R"({"enabled":true,"disabledApps":["notepad.exe","codex"],"language":"de"})");
+    require(parsed.disabled_apps == std::vector<std::string>{"notepad.exe", "codex"},
+        "disabled apps are read as a whole list");
+    require(parsed.language == "de", "settings after the app list are still read");
+    require(clf::parse_settings_json(R"({"enabled":true})").disabled_apps.empty(),
+        "every app is enabled by default");
+    require(clf::parse_settings_json(R"({"enabled":false,"disabledApps":[1]})").enabled,
+        "a malformed app list falls back to default settings");
+}
 }
 
 int wmain(int argc, wchar_t** argv) {
@@ -338,6 +351,7 @@ int wmain(int argc, wchar_t** argv) {
     const auto directory_path = std::filesystem::path(directory);
     try {
         clf::set_language("en");
+        test_disabled_apps_setting();
         clf::CodexClient client(executable, directory);
 
         stage("main.warm_up");

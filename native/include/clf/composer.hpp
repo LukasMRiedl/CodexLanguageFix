@@ -5,6 +5,13 @@
 
 namespace clf {
 int run_composer_worker(uint32_t parent_id);
+// key identifies the app in Settings::disabled_apps: "codex", "learnharness",
+// or the lowercase executable name. Empty for this app and unknown processes.
+struct AppIdentity {
+  std::string key;
+  std::wstring name;
+};
+std::optional<AppIdentity> app_identity(uint32_t pid);
 struct ComposerDiagnostics {
   uint64_t capture_count{}, poll_count{}, full_layout_count{},
       geometry_check_count{}, geometry_node_check_count{},
