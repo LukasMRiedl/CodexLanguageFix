@@ -357,9 +357,9 @@ std::optional<Rect> pen_bounds(const Snapshot& snapshot, Rect caret, double scal
     const Rect editor = snapshot.editor_bounds.value_or(snapshot.bounds);
     if (!hit(editor) || (snapshot.right_control && hit(*snapshot.right_control)))
         return std::nullopt;
-    // Slightly smaller than the line, vertically centred beside the caret; the tip points at it.
-    const double size = std::round(std::max(caret.height * .75, 10 * scale));
-    return Rect{std::round(caret.x + caret.width + 2 * scale), std::round(y - size / 2), size, size};
+    // Under half the line height, at the caret's upper right; the tip points down at it.
+    const double size = std::round(std::max(caret.height * .45, 8 * scale));
+    return Rect{std::round(caret.x + caret.width + scale), std::round(caret.y - size * .4), size, size};
 }
 
 bool same_editor(const Snapshot& a, const Snapshot& b) {
