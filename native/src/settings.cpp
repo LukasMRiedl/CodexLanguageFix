@@ -6,6 +6,8 @@
 #include <knownfolders.h>
 #include <shlobj.h>
 #include <winreg.h>
+#include <sddl.h>
+#include <taskschd.h>
 
 #include <nlohmann/json.hpp>
 
@@ -408,43 +410,132 @@ void save_settings(const Settings& settings) {
     }
 }
 
-void set_autostart(bool enabled) {
-    constexpr wchar_t registry_path[] = L"Software\\Microsoft\\Windows\\CurrentVersion\\Run";
-    constexpr wchar_t value_name[] = L"CodexLanguageFix";
+namespace {
+constexpr wchar_t run_path[] = L"Software\\Microsoft\\Windows\\CurrentVersion\\Run";
+constexpr wchar_t run_value[] = L"CodexLanguageFix";
+
+// Older versions started through the Run key, which Windows works through one
+// entry at a time, often minutes after sign-in.
+void remove_run_entry() {
     HKEY key = nullptr;
-    const auto open_status = RegCreateKeyExW(HKEY_CURRENT_USER, registry_path, 0, nullptr, 0,
-        KEY_SET_VALUE | KEY_QUERY_VALUE, nullptr, &key, nullptr);
-    if (open_status != ERROR_SUCCESS) throw AppError("AutostartChangeFailed");
-    const auto close_key = [&] { RegCloseKey(key); };
-    try {
-        if (enabled) {
-            const auto executable = module_path();
-            const std::wstring command = L"\"" + executable + L"\" --autostart";
-            check_registry(RegSetValueExW(key, value_name, 0, REG_SZ,
-                reinterpret_cast<const BYTE*>(command.c_str()),
-                static_cast<DWORD>((command.size() + 1) * sizeof(wchar_t))));
-        } else {
-            const auto status = RegDeleteValueW(key, value_name);
-            if (status != ERROR_SUCCESS && status != ERROR_FILE_NOT_FOUND) check_registry(status);
+    if (RegOpenKeyExW(HKEY_CURRENT_USER, run_path, 0, KEY_SET_VALUE, &key) != ERROR_SUCCESS) return;
+    const auto status = RegDeleteValueW(key, run_value);
+    RegCloseKey(key);
+    if (status != ERROR_SUCCESS && status != ERROR_FILE_NOT_FOUND) check_registry(status);
+}
+
+std::wstring user_sid() {
+    HANDLE token = nullptr;
+    if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &token)) throw AppError("AutostartChangeFailed");
+    std::array<BYTE, SECURITY_MAX_SID_SIZE + sizeof(TOKEN_USER)> buffer{};
+    DWORD size = 0;
+    const bool read = GetTokenInformation(token, TokenUser, buffer.data(), DWORD(buffer.size()), &size);
+    CloseHandle(token);
+    LPWSTR text = nullptr;
+    if (!read || !ConvertSidToStringSidW(reinterpret_cast<TOKEN_USER*>(buffer.data())->User.Sid, &text))
+        throw AppError("AutostartChangeFailed");
+    std::wstring sid(text);
+    LocalFree(text);
+    return sid;
+}
+
+std::wstring xml_escape(std::wstring_view text) {
+    std::wstring out;
+    for (const wchar_t c : text) {
+        switch (c) {
+        case L'&': out += L"&amp;"; break;
+        case L'<': out += L"&lt;"; break;
+        case L'>': out += L"&gt;"; break;
+        case L'"': out += L"&quot;"; break;
+        default: out.push_back(c);
         }
-        close_key();
-    } catch (...) {
-        close_key();
-        throw;
     }
+    return out;
+}
+
+void check_task(HRESULT result) {
+    if (FAILED(result)) throw AppError("AutostartChangeFailed");
+}
+
+// Runs a callback with the task scheduler's root folder; each user has an own
+// task, named after the account's SID, that starts at that user's sign-in.
+template <class F> auto with_task_folder(F callback) {
+    const HRESULT apartment = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+    if (FAILED(apartment) && apartment != RPC_E_CHANGED_MODE) throw AppError("AutostartChangeFailed");
+    struct Apartment {
+        bool owned;
+        ~Apartment() { if (owned) CoUninitialize(); }
+    } scope{SUCCEEDED(apartment)};
+    ITaskService* service = nullptr;
+    check_task(CoCreateInstance(CLSID_TaskScheduler, nullptr, CLSCTX_INPROC_SERVER, IID_ITaskService,
+        reinterpret_cast<void**>(&service)));
+    struct Release {
+        IUnknown*& object;
+        ~Release() { if (object) object->Release(); }
+    };
+    Release service_release{reinterpret_cast<IUnknown*&>(service)};
+    VARIANT empty{};
+    check_task(service->Connect(empty, empty, empty, empty));
+    ITaskFolder* folder = nullptr;
+    BSTR root = SysAllocString(L"\\");
+    const HRESULT opened = service->GetFolder(root, &folder);
+    SysFreeString(root);
+    check_task(opened);
+    Release folder_release{reinterpret_cast<IUnknown*&>(folder)};
+    return callback(*folder);
+}
+} // namespace
+
+void set_autostart(bool enabled) {
+    const auto sid = user_sid();
+    const std::wstring name = L"CodexLanguageFix " + sid;
+    with_task_folder([&](ITaskFolder& folder) {
+        BSTR task_name = SysAllocString(name.c_str());
+        if (enabled) {
+            const std::wstring xml =
+                L"<?xml version=\"1.0\" encoding=\"UTF-16\"?>"
+                L"<Task version=\"1.2\" xmlns=\"http://schemas.microsoft.com/windows/2004/02/mit/task\">"
+                L"<RegistrationInfo><Description>Starts Codex Language Fix at sign-in.</Description></RegistrationInfo>"
+                L"<Triggers><LogonTrigger><Enabled>true</Enabled><UserId>" + sid + L"</UserId></LogonTrigger></Triggers>"
+                L"<Principals><Principal id=\"Author\"><UserId>" + sid + L"</UserId>"
+                L"<LogonType>InteractiveToken</LogonType><RunLevel>LeastPrivilege</RunLevel></Principal></Principals>"
+                L"<Settings><MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>"
+                L"<DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>"
+                L"<StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>"
+                L"<ExecutionTimeLimit>PT0S</ExecutionTimeLimit><Priority>5</Priority></Settings>"
+                L"<Actions Context=\"Author\"><Exec><Command>" + xml_escape(module_path()) +
+                L"</Command><Arguments>--autostart</Arguments></Exec></Actions></Task>";
+            BSTR definition = SysAllocString(xml.c_str());
+            VARIANT empty{};
+            IRegisteredTask* task = nullptr;
+            const HRESULT result = folder.RegisterTask(task_name, definition, TASK_CREATE_OR_UPDATE, empty, empty,
+                TASK_LOGON_INTERACTIVE_TOKEN, empty, &task);
+            SysFreeString(definition);
+            SysFreeString(task_name);
+            if (task) task->Release();
+            check_task(result);
+        } else {
+            const HRESULT result = folder.DeleteTask(task_name, 0);
+            SysFreeString(task_name);
+            if (result != HRESULT_FROM_WIN32(ERROR_FILE_NOT_FOUND)) check_task(result);
+        }
+    });
+    remove_run_entry();
 }
 
 bool autostart_enabled() {
-    constexpr wchar_t registry_path[] = L"Software\\Microsoft\\Windows\\CurrentVersion\\Run";
-    constexpr wchar_t value_name[] = L"CodexLanguageFix";
-    HKEY key = nullptr;
-    const auto open_status = RegOpenKeyExW(HKEY_CURRENT_USER, registry_path, 0, KEY_QUERY_VALUE, &key);
-    if (open_status == ERROR_FILE_NOT_FOUND) return false;
-    if (open_status != ERROR_SUCCESS) throw AppError("AutostartChangeFailed");
-    DWORD type = 0;
-    DWORD size = 0;
-    const auto status = RegQueryValueExW(key, value_name, nullptr, &type, nullptr, &size);
-    RegCloseKey(key);
-    return status == ERROR_SUCCESS && (type == REG_SZ || type == REG_EXPAND_SZ);
-}
-} // namespace clf
+    const std::wstring name = L"CodexLanguageFix " + user_sid();
+    return with_task_folder([&](ITaskFolder& folder) {
+        BSTR task_name = SysAllocString(name.c_str());
+        IRegisteredTask* task = nullptr;
+        const HRESULT result = folder.GetTask(task_name, &task);
+        SysFreeString(task_name);
+        if (result == HRESULT_FROM_WIN32(ERROR_FILE_NOT_FOUND)) return false;
+        check_task(result);
+        VARIANT_BOOL on = VARIANT_FALSE;
+        const HRESULT state = task->get_Enabled(&on);
+        task->Release();
+        check_task(state);
+        return on == VARIANT_TRUE;
+    });
+}} // namespace clf
