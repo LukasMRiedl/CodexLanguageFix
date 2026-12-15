@@ -352,13 +352,15 @@ std::optional<Rect> pen_bounds(const Snapshot& snapshot, std::optional<Rect> car
     const Rect editor = snapshot.editor_bounds.value_or(snapshot.bounds);
     if (scale <= 0 || editor.empty || editor.width <= 0 || editor.height <= 0) return std::nullopt;
     if (caret && !caret->empty && caret->height > 0) {
-        const double x = caret->x + caret->width / 2, y = caret->y + caret->height / 2;
+        // Probe the caret's first line: a tall multi-line selection may extend past the field.
+        const double x = caret->x + caret->width / 2, y = caret->y + (std::min)(caret->height, 32 * scale) / 2;
         const auto hit = [x, y](Rect r) {
             return !r.empty && x >= r.x && x < r.x + r.width && y >= r.y && y < r.y + r.height;
         };
         if (hit(editor) && !(snapshot.right_control && hit(*snapshot.right_control))) {
             // Under half the line height, at the caret's upper right; the tip points down at it.
-            const double size = std::round(std::max(caret->height * .45, 8 * scale));
+            // A multi-line selection reports one tall caret, so the size is capped at a line's.
+            const double size = std::round(std::clamp(caret->height * .45, 8 * scale, 14 * scale));
             return Rect{std::round(caret->x + caret->width + scale), std::round(caret->y - size * .1), size, size};
         }
     }
