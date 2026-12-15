@@ -172,7 +172,7 @@ int main() {
         const auto pen = pen_bounds(snapshot, rect(1000, 1440, 2, 40), 2);
         check(pen && *pen == rect(1004, 1438, 18, 18), "small pen sits at the upper right of the caret");
         check(pen_bounds(snapshot, rect(1000, 1440, 2, 8), 2)->width == 16, "pen keeps a legible minimum size");
-        check(pen_bounds(snapshot, rect(1000, 1440, 2, 300), 2) == rect(1004, 1437, 28, 28), "multi-line selection keeps a line-sized pen");
+        check(pen_bounds(snapshot, rect(1000, 1440, 2, 300), 2) == rect(1004, 1438, 24, 24), "multi-line selection keeps a line-sized pen");
         auto covered = snapshot;
         covered.right_control = rect(990, 1440, 40, 40);
         check(pen_bounds(covered, rect(1000, 1440, 2, 40), 2) == pen_bounds(covered, std::nullopt, 2), "caret in an editor control falls back to the field");

@@ -360,7 +360,7 @@ std::optional<Rect> pen_bounds(const Snapshot& snapshot, std::optional<Rect> car
         if (hit(editor) && !(snapshot.right_control && hit(*snapshot.right_control))) {
             // Under half the line height, at the caret's upper right; the tip points down at it.
             // A multi-line selection reports one tall caret, so the size is capped at a line's.
-            const double size = std::round(std::clamp(caret->height * .45, 8 * scale, 14 * scale));
+            const double size = std::round(std::clamp(caret->height * .45, 8 * scale, 12 * scale));
             return Rect{std::round(caret->x + caret->width + scale), std::round(caret->y - size * .1), size, size};
         }
     }
