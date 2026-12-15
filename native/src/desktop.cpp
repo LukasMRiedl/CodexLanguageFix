@@ -98,6 +98,10 @@ class Desktop {
   int penSize{};
   bool penDark{};
   bool caretPending{};
+  // Line height learned for the editor the pen follows, at that DPI scale.
+  std::vector<int> penRuntime;
+  uint64_t penHost{};
+  double penScale{}, penLine{};
   std::atomic_bool shuttingDown{};
   UINT taskbarCreated{}, draftModifiers{}, draftKey{};
   std::vector<HWINEVENTHOOK> hooks;
@@ -786,9 +790,18 @@ class Desktop {
   void follow_caret() {
     caretPending = false;
     std::optional<Rect> box;
-    if (pen_ready())
-      box = pen_bounds(*state.snapshot, caret(),
-                       GetDpiForWindow(status) / 96.);
+    if (pen_ready()) {
+      const auto &s = *state.snapshot;
+      const double scale = GetDpiForWindow(status) / 96.;
+      if (s.runtime_id != penRuntime || s.host_window != penHost ||
+          scale != penScale) {
+        penRuntime = s.runtime_id;
+        penHost = s.host_window;
+        penScale = scale;
+        penLine = 0;
+      }
+      box = pen_bounds(s, caret(), scale, penLine);
+    }
     if (!box || !pen_bitmap(int(box->width))) {
       if (IsWindowVisible(pen))
         ShowWindow(pen, SW_HIDE);

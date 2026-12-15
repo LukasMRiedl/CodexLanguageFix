@@ -52,6 +52,9 @@ std::optional<ToolbarAssociation> associate_toolbar(Rect editor, Rect document,
     const std::vector<ComposerControlBounds>& controls, double dpi_scale);
 std::optional<Rect> overlay_placement(const Snapshot& snapshot, Rect screen, double scale);
 // Square pen indicator at the text caret, or beside the editor when the caret is unknown.
-std::optional<Rect> pen_bounds(const Snapshot& snapshot, std::optional<Rect> caret, double scale);
+// line_height holds the smallest caret height seen in this editor (0 when unknown) and is updated
+// here; the caller resets it when the editor or scale changes.
+std::optional<Rect> pen_bounds(const Snapshot& snapshot, std::optional<Rect> caret, double scale,
+    double& line_height);
 bool same_editor(const Snapshot& a, const Snapshot& b);
 }

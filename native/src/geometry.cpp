@@ -348,19 +348,24 @@ std::optional<Rect> overlay_placement(const Snapshot& snapshot, Rect screen, dou
         snapshot.right_control, snapshot.placement_bounds, snapshot.editor_text_bounds);
 }
 
-std::optional<Rect> pen_bounds(const Snapshot& snapshot, std::optional<Rect> caret, double scale) {
+std::optional<Rect> pen_bounds(const Snapshot& snapshot, std::optional<Rect> caret, double scale,
+    double& line_height) {
     const Rect editor = snapshot.editor_bounds.value_or(snapshot.bounds);
     if (scale <= 0 || editor.empty || editor.width <= 0 || editor.height <= 0) return std::nullopt;
     if (caret && !caret->empty && caret->height > 0) {
-        // Probe the caret's first line: a tall multi-line selection may extend past the field.
-        const double x = caret->x + caret->width / 2, y = caret->y + (std::min)(caret->height, 32 * scale) / 2;
+        // A multi-line selection reports one caret spanning all its lines. The smallest caret
+        // seen in this editor is a single line, so the selection cannot enlarge the pen.
+        const double line = line_height > 0 ? (std::min)(line_height, caret->height) : caret->height;
+        // Probe the caret's first line: a tall selection may extend past the field.
+        const double x = caret->x + caret->width / 2, y = caret->y + (std::min)(line, 32 * scale) / 2;
         const auto hit = [x, y](Rect r) {
             return !r.empty && x >= r.x && x < r.x + r.width && y >= r.y && y < r.y + r.height;
         };
         if (hit(editor) && !(snapshot.right_control && hit(*snapshot.right_control))) {
+            line_height = line;
             // Under half the line height, at the caret's upper right; the tip points down at it.
-            // A multi-line selection reports one tall caret, so the size is capped at a line's.
-            const double size = std::round(std::clamp(caret->height * .45, 8 * scale, 12 * scale));
+            // The cap bounds a selection seen before any single-line caret.
+            const double size = std::round(std::clamp(line * .45, 8 * scale, 12 * scale));
             return Rect{std::round(caret->x + caret->width + scale), std::round(caret->y - size * .1), size, size};
         }
     }

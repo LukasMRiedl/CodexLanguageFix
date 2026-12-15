@@ -169,19 +169,28 @@ int main() {
         check(!overlay_placement(inside_only, inside_only.bounds, 1), "unknown editor text bounds reject in-editor placement");
         inside_only.editor_text_bounds = std::vector<Rect>{};
         check(overlay_placement(inside_only, inside_only.bounds, 1).has_value(), "verified empty editor text bounds allow safe in-editor placement");
-        const auto pen = pen_bounds(snapshot, rect(1000, 1440, 2, 40), 2);
-        check(pen && *pen == rect(1004, 1438, 18, 18), "small pen sits at the upper right of the caret");
-        check(pen_bounds(snapshot, rect(1000, 1440, 2, 8), 2)->width == 16, "pen keeps a legible minimum size");
-        check(pen_bounds(snapshot, rect(1000, 1440, 2, 300), 2) == rect(1004, 1438, 24, 24), "multi-line selection keeps a line-sized pen");
+        const auto fresh_pen = [](const Snapshot& s, std::optional<Rect> caret, double scale) {
+            double line = 0;
+            return pen_bounds(s, caret, scale, line);
+        };
+        double line = 0;
+        const auto pen = pen_bounds(snapshot, rect(1000, 1440, 2, 40), 2, line);
+        check(pen && *pen == rect(1004, 1438, 18, 18) && line == 40, "small pen sits at the upper right of the caret");
+        check(pen_bounds(snapshot, rect(1000, 1440, 2, 120), 2, line) == pen && line == 40,
+            "multi-line selection keeps the single-line pen size");
+        check(pen_bounds(snapshot, rect(1000, 1440, 2, 38), 2, line)->width == 17 && line == 38, "a smaller caret updates the line height");
+        check(pen_bounds(snapshot, rect(1000, 1600, 2, 10), 2, line) && line == 38, "a caret outside the editor teaches nothing");
+        check(fresh_pen(snapshot, rect(1000, 1440, 2, 8), 2)->width == 16, "pen keeps a legible minimum size");
+        check(fresh_pen(snapshot, rect(1000, 1440, 2, 300), 2) == rect(1004, 1438, 24, 24), "selection before any caret stays capped");
         auto covered = snapshot;
         covered.right_control = rect(990, 1440, 40, 40);
-        check(pen_bounds(covered, rect(1000, 1440, 2, 40), 2) == pen_bounds(covered, std::nullopt, 2), "caret in an editor control falls back to the field");
+        check(fresh_pen(covered, rect(1000, 1440, 2, 40), 2) == fresh_pen(covered, std::nullopt, 2), "caret in an editor control falls back to the field");
         const auto field = snapshot.editor_bounds.value_or(snapshot.bounds);
         const auto beside = rect(field.x + field.width + 4, field.y + 4, 20, 20);
-        check(pen_bounds(snapshot, Rect{}, 2) == beside, "empty caret falls back to the field");
-        check(pen_bounds(snapshot, std::nullopt, 2) == beside, "pen marks the field when the caret is unknown");
-        check(pen_bounds(snapshot, rect(1000, 1600, 2, 40), 2) == beside, "pen marks the field for a caret outside it");
-        check(pen_bounds(snapshot, std::nullopt, 0) == std::nullopt, "pen requires a valid scale");
+        check(fresh_pen(snapshot, Rect{}, 2) == beside, "empty caret falls back to the field");
+        check(fresh_pen(snapshot, std::nullopt, 2) == beside, "pen marks the field when the caret is unknown");
+        check(fresh_pen(snapshot, rect(1000, 1600, 2, 40), 2) == beside, "pen marks the field for a caret outside it");
+        check(fresh_pen(snapshot, std::nullopt, 0) == std::nullopt, "pen requires a valid scale");
         snapshot.runtime_id = {1, 2};
         check(same_editor(snapshot, snapshot), "same editor identity");
         auto other = snapshot;
