@@ -1794,7 +1794,10 @@ public:
             v)
           s.read_method = "value_pattern";
       }
-      if (s.field_category == "chat") {
+      // An empty Chromium editor can report its placeholder as its text, the
+      // same text as its accessible name. Treat that as an empty field in
+      // every editor, not only chat composers.
+      {
         auto name = property(e.Get(), UIA_NamePropertyId);
         auto trimmed = s.text;
         while (!trimmed.empty() &&
