@@ -7,7 +7,6 @@
 #include <shellapi.h>
 #include <objbase.h>
 #include <xmllite.h>
-#include <winhttp.h>
 
 #include <nlohmann/json.hpp>
 
@@ -43,7 +42,6 @@
 #pragma comment(lib, "xmllite.lib")
 #pragma comment(lib, "ole32.lib")
 #pragma comment(lib, "shell32.lib")
-#pragma comment(lib, "winhttp.lib")
 
 namespace clf {
 namespace {
@@ -1955,79 +1953,129 @@ void CodexClient::close() {
 namespace {
 constexpr char kClaudeModel[] = "claude-haiku-5-5";
 
-struct InternetHandle {
-    HINTERNET value{};
-    InternetHandle() = default;
-    explicit InternetHandle(HINTERNET handle) : value(handle) {}
-    InternetHandle(const InternetHandle&) = delete;
-    InternetHandle& operator=(const InternetHandle&) = delete;
-    ~InternetHandle() { if (value) WinHttpCloseHandle(value); }
+std::wstring find_claude_executable() {
+    wchar_t profile[MAX_PATH]{};
+    const DWORD length = GetEnvironmentVariableW(L"USERPROFILE", profile, MAX_PATH);
+    if (length > 0 && length < MAX_PATH) {
+        const auto installed = std::filesystem::path(profile) / L".local" / L"bin" / L"claude.exe";
+        std::error_code error;
+        if (std::filesystem::is_regular_file(installed, error)) return installed.wstring();
+    }
+    wchar_t found[MAX_PATH]{};
+    const DWORD found_length = SearchPathW(nullptr, L"claude.exe", nullptr, MAX_PATH, found, nullptr);
+    return found_length > 0 && found_length < MAX_PATH ? std::wstring(found, found_length) : std::wstring{};
+}
+
+struct OwnedHandle {
+    HANDLE value{};
+    OwnedHandle() = default;
+    OwnedHandle(const OwnedHandle&) = delete;
+    OwnedHandle& operator=(const OwnedHandle&) = delete;
+    ~OwnedHandle() { reset(); }
+    void reset() { if (value && value != INVALID_HANDLE_VALUE) CloseHandle(value); value = nullptr; }
 };
 
-std::wstring environment_value(const wchar_t* name) {
-    const DWORD length = GetEnvironmentVariableW(name, nullptr, 0);
-    if (length == 0) return {};
-    std::wstring value(length, L'\0');
-    const DWORD written = GetEnvironmentVariableW(name, value.data(), length);
-    value.resize(written < length ? written : 0);
-    return value;
+// Runs one headless Claude Code request with the signed-in claude.ai
+// subscription and returns its JSON result line.
+std::string run_claude(const std::wstring& executable, const std::wstring& arguments,
+    const std::string& input, std::stop_token stop, const Deadline& deadline) {
+    SECURITY_ATTRIBUTES attributes{sizeof(attributes), nullptr, TRUE};
+    OwnedHandle child_stdin, parent_stdin, parent_stdout, child_stdout, child_stderr;
+    if (!CreatePipe(&parent_stdout.value, &child_stdout.value, &attributes, 0)
+        || !SetHandleInformation(parent_stdout.value, HANDLE_FLAG_INHERIT, 0)
+        || !CreatePipe(&child_stdin.value, &parent_stdin.value, &attributes, 0)
+        || !SetHandleInformation(parent_stdin.value, HANDLE_FLAG_INHERIT, 0))
+        throw_app("LunaRequestFailed");
+    child_stderr.value = CreateFileW(L"NUL", GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE,
+        &attributes, OPEN_EXISTING, 0, nullptr);
+    if (child_stderr.value == INVALID_HANDLE_VALUE) throw_app("LunaRequestFailed");
+
+    SIZE_T attribute_bytes{};
+    InitializeProcThreadAttributeList(nullptr, 1, 0, &attribute_bytes);
+    std::vector<BYTE> attribute_storage(attribute_bytes);
+    auto attribute_list = reinterpret_cast<PPROC_THREAD_ATTRIBUTE_LIST>(attribute_storage.data());
+    if (!InitializeProcThreadAttributeList(attribute_list, 1, 0, &attribute_bytes)) throw_app("LunaRequestFailed");
+    struct AttributeCleanup {
+        PPROC_THREAD_ATTRIBUTE_LIST value;
+        ~AttributeCleanup() { DeleteProcThreadAttributeList(value); }
+    } attribute_cleanup{attribute_list};
+    HANDLE inherited[] = {child_stdin.value, child_stdout.value, child_stderr.value};
+    if (!UpdateProcThreadAttribute(attribute_list, 0, PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
+        inherited, sizeof(inherited), nullptr, nullptr)) throw_app("LunaRequestFailed");
+    STARTUPINFOEXW startup{};
+    startup.StartupInfo.cb = sizeof(startup);
+    startup.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
+    startup.StartupInfo.hStdInput = child_stdin.value;
+    startup.StartupInfo.hStdOutput = child_stdout.value;
+    startup.StartupInfo.hStdError = child_stderr.value;
+    startup.lpAttributeList = attribute_list;
+    std::wstring command = quote_windows_argument(executable) + arguments;
+    const auto directory = application_directory();
+    PROCESS_INFORMATION info{};
+    const BOOL created = CreateProcessW(executable.c_str(), command.data(), nullptr, nullptr, TRUE,
+        CREATE_NO_WINDOW | CREATE_UNICODE_ENVIRONMENT | EXTENDED_STARTUPINFO_PRESENT,
+        nullptr, directory.c_str(), &startup.StartupInfo, &info);
+    child_stdin.reset(); child_stdout.reset(); child_stderr.reset();
+    if (!created) throw_app("LunaRequestFailed");
+    CloseHandle(info.hThread);
+    OwnedHandle process; process.value = info.hProcess;
+    // A writer thread keeps a child that never reads stdin from blocking us.
+    std::jthread writer([&input, handle = std::exchange(parent_stdin.value, nullptr)] {
+        DWORD written = 0;
+        std::size_t offset = 0;
+        while (offset < input.size() && WriteFile(handle, input.data() + offset,
+            static_cast<DWORD>((std::min<std::size_t>)(input.size() - offset, 1u << 16)), &written, nullptr))
+            offset += written;
+        CloseHandle(handle);
+    });
+    // Declared after the writer so the child is gone before the writer joins.
+    struct Terminate {
+        HANDLE process;
+        ~Terminate() {
+            if (WaitForSingleObject(process, 0) == WAIT_TIMEOUT) TerminateProcess(process, 1);
+            WaitForSingleObject(process, 2000);
+        }
+    } terminate{process.value};
+
+    std::string output;
+    while (true) {
+        check_cancel(stop, deadline);
+        DWORD available = 0;
+        if (!PeekNamedPipe(parent_stdout.value, nullptr, 0, nullptr, &available, nullptr)) break;
+        if (available == 0) {
+            if (WaitForSingleObject(process.value, 5) == WAIT_OBJECT_0) {
+                if (!PeekNamedPipe(parent_stdout.value, nullptr, 0, nullptr, &available, nullptr) || available == 0) break;
+            }
+            continue;
+        }
+        if (output.size() + available > 4u * 1024 * 1024) throw_app("LunaInvalidResponse");
+        const auto offset = output.size();
+        output.resize(offset + available);
+        DWORD read = 0;
+        if (!ReadFile(parent_stdout.value, output.data() + offset, available, &read, nullptr)) break;
+        output.resize(offset + read);
+    }
+    DWORD exit_code = 1;
+    WaitForSingleObject(process.value, 2000);
+    if (!GetExitCodeProcess(process.value, &exit_code) || exit_code != 0) throw_app("LunaRequestFailed");
+    return output;
 }
 } // namespace
 
 struct ClaudeClient::Impl {
-    std::wstring api_key = environment_value(L"ANTHROPIC_API_KEY");
-    InternetHandle session, connection;
+    std::wstring executable = find_claude_executable();
+    std::wstring arguments;
 
     Impl() {
-        if (api_key.empty()) return;
-        session.value = WinHttpOpen(L"CodexLanguageFix", WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
-            WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
-        if (!session.value) return;
-        DWORD protocols = WINHTTP_PROTOCOL_FLAG_HTTP2;
-        WinHttpSetOption(session.value, WINHTTP_OPTION_ENABLE_HTTP_PROTOCOL, &protocols, sizeof(protocols));
-        connection.value = WinHttpConnect(session.value, L"api.anthropic.com", INTERNET_DEFAULT_HTTPS_PORT, 0);
+        // Fastest configuration: Haiku at low effort, no tools, MCP servers,
+        // settings, slash commands or saved session; only the proofreading prompt.
+        arguments = L" -p --model " + utf16(kClaudeModel) + L" --effort low --tools \"\" --strict-mcp-config"
+            L" --setting-sources \"\" --no-session-persistence --disable-slash-commands --output-format json"
+            L" --system-prompt " + quote_windows_argument(utf16(std::string(kBaselinePrompt)))
+            + L" --json-schema " + quote_windows_argument(utf16(correction_output_schema().dump()));
     }
 
-    bool available() const { return !api_key.empty() && connection.value; }
-
-    // One request on the shared connection. Cancellation closes the request
-    // handle, which aborts the blocking WinHTTP call.
-    std::string send(const wchar_t* verb, const wchar_t* path, const std::string& body, std::stop_token stop) {
-        if (!available()) throw_app("LunaRequestFailed");
-        std::atomic<HINTERNET> request{WinHttpOpenRequest(connection.value, verb, path, nullptr,
-            WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES, WINHTTP_FLAG_SECURE)};
-        const HINTERNET handle = request.load();
-        if (!handle) throw_app("LunaRequestFailed");
-        auto release = [&request] { if (const auto open = request.exchange(nullptr)) WinHttpCloseHandle(open); };
-        struct Release { std::function<void()> run; ~Release() { run(); } } guard{release};
-        std::stop_callback cancel(stop, release);
-        WinHttpSetTimeouts(handle, 5'000, 5'000, 10'000, 60'000);
-        const std::wstring headers = L"content-type: application/json\r\nanthropic-version: 2026-10-21\r\nx-api-key: "
-            + api_key + L"\r\n";
-        const auto size = static_cast<DWORD>(body.size());
-        bool ok = WinHttpSendRequest(handle, headers.c_str(), static_cast<DWORD>(-1L),
-                      const_cast<char*>(body.data()), size, size, 0)
-            && WinHttpReceiveResponse(handle, nullptr);
-        DWORD status = 0, status_size = sizeof(status);
-        ok = ok && WinHttpQueryHeaders(handle, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
-            WINHTTP_HEADER_NAME_BY_INDEX, &status, &status_size, WINHTTP_NO_HEADER_INDEX);
-        std::string response;
-        while (ok) {
-            DWORD available_bytes = 0;
-            if (!WinHttpQueryDataAvailable(handle, &available_bytes)) { ok = false; break; }
-            if (available_bytes == 0) break;
-            if (response.size() + available_bytes > 4u * 1024 * 1024) { ok = false; break; }
-            const auto offset = response.size();
-            response.resize(offset + available_bytes);
-            DWORD read = 0;
-            if (!WinHttpReadData(handle, response.data() + offset, available_bytes, &read)) { ok = false; break; }
-            response.resize(offset + read);
-        }
-        check_cancel(stop);
-        if (!ok) throw_app("LunaRequestFailed");
-        if (status != 200) throw_app("LunaRequestFailed");
-        return response;
-    }
+    bool available() const { return !executable.empty(); }
 
     Correction correct(const std::wstring& text, std::stop_token stop) {
         if (text.empty()) return Correction{text, 0, 0.0, {}};
@@ -2037,47 +2085,29 @@ struct ClaudeClient::Impl {
         const auto started = Clock::now();
         const auto deadline = Deadline::after(std::chrono::seconds(60));
         const auto protected_text = ProtectedText::create(text);
-        const auto input_json = json{{"source_text", utf8(protected_text.text)}}.dump(-1, ' ', false);
-        // Fastest configuration: no thinking, lowest effort, one non-streamed reply.
-        const json request = {
-            {"model", kClaudeModel},
-            {"max_tokens", (std::min<std::size_t>)(32'000, protected_text.text.size() + 1'024)},
-            {"system", std::string(kBaselinePrompt)},
-            {"thinking", {{"type", "disabled"}}},
-            {"output_config", {
-                {"effort", "low"},
-                {"format", {{"type", "json_schema"}, {"schema", correction_output_schema()}}}
-            }},
-            {"messages", json::array({{{"role", "user"}, {"content", input_json}}})}
-        };
-        const auto body = request.dump(-1, ' ', false);
+        const auto input = json{{"source_text", utf8(protected_text.text)}}.dump(-1, ' ', false);
         try {
             const auto layout = finish_correction(text, [&] {
-                return restore_response(text, protected_text, message_text(send(L"POST", L"/v1/messages", body, stop)));
+                return restore_response(text, protected_text,
+                    structured_output(run_claude(executable, arguments, input, stop, deadline)));
             }, stop, deadline);
             const auto elapsed = std::chrono::duration<double, std::milli>(Clock::now() - started).count();
-            return Correction{layout, layout == text ? 0 : 1, elapsed, std::string(kClaudeModel) + "/low/no-thinking"};
+            return Correction{layout, layout == text ? 0 : 1, elapsed, std::string(kClaudeModel) + "/low/claude-code"};
         } catch (const DeadlineExceeded&) {
             throw_app("LunaTimeout");
         }
     }
 
-    // The structured reply is the text block of a normally finished message.
-    static std::string message_text(const std::string& raw) {
-        json message;
-        try { message = json::parse(raw); }
+    // The schema-validated reply of a successful run.
+    static std::string structured_output(const std::string& raw) {
+        json result;
+        try { result = json::parse(raw); }
         catch (...) { throw_app("LunaInvalidResponse"); }
-        if (!message.is_object() || message.value("stop_reason", std::string{}) != "end_turn")
-            throw_app("LunaInvalidResponse");
-        const auto content = message.find("content");
-        if (content == message.end() || !content->is_array()) throw_app("LunaInvalidResponse");
-        for (const auto& block : *content) {
-            if (block.is_object() && block.value("type", std::string{}) == "text") {
-                const auto text = block.find("text");
-                if (text != block.end() && text->is_string()) return text->get<std::string>();
-            }
-        }
-        throw_app("LunaInvalidResponse");
+        if (!result.is_object() || result.value("is_error", true) || result.value("subtype", std::string{}) != "success")
+            throw_app("LunaRequestFailed");
+        const auto output = result.find("structured_output");
+        if (output == result.end() || !output->is_object()) throw_app("LunaInvalidResponse");
+        return output->dump();
     }
 };
 

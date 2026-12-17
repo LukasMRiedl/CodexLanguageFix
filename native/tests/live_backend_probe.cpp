@@ -262,6 +262,22 @@ json run_probe() {
     };
 }
 
+json run_claude_probe() {
+    clf::ClaudeClient client;
+    if (!client.available()) throw ProbeFailure{"claude", "claude_cli_available"};
+    const std::wstring source = L"Ich weis nicht ob das stimmt, aber die Kinder spielt draussen.\nSiehe `src/main.cpp`.";
+    json runs = json::array();
+    for (int run = 0; run < 2; ++run) {
+        const auto result = client.correct(source);
+        if (result.text.find(L"`src/main.cpp`") == std::wstring::npos) throw ProbeFailure{"claude", "protected_span"};
+        if (result.text.find(L"spielen") == std::wstring::npos || result.text.find(L"wei\u00df") == std::wstring::npos)
+            throw ProbeFailure{"claude", "corrected"};
+        if (newline_count(result.text) != 1) throw ProbeFailure{"claude", "layout"};
+        runs.push_back({{"elapsedMs", result.elapsed_ms}, {"profile", result.profile}});
+    }
+    return {{"status", "passed"}, {"backend", "claude"}, {"runs", runs}};
+}
+
 } // namespace
 
 int wmain() {
@@ -273,7 +289,10 @@ int wmain() {
     }
 
     try {
-        std::cout << run_probe().dump(2) << '\n';
+        wchar_t backend[8]{};
+        const bool claude = GetEnvironmentVariableW(L"CLF_LIVE_BACKEND", backend, 8) == 6
+            && std::wstring_view(backend) == L"claude";
+        std::cout << (claude ? run_claude_probe() : run_probe()).dump(2) << '\n';
         return 0;
     } catch (const ProbeFailure& failure) {
         std::cout << json{

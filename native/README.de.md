@@ -22,14 +22,18 @@ LearnHarness wird wie jede andere App behandelt. Ein lokaler Fork, der über
 ## Claude Haiku als Backup
 
 Scheitert eine Korrektur über Codex, versucht die App sie einmal mit Claude Haiku
-(`claude-haiku-5-5`) über die Anthropic-API. Verwendet wird die schnellste
-Konfiguration: ohne Thinking, Effort `low`, eine nicht gestreamte Antwort über
-eine wiederverwendete HTTP/2-Verbindung. Prompt, Schutzbereiche und Prüfung des
-Ergebnisses sind dieselben wie bei Codex. Vorabkorrekturen laufen nur über Codex.
+(`claude-haiku-5-5`). Sie ruft dazu die installierte Claude-Code-CLI
+(`%USERPROFILE%\.local\bin\claude.exe` oder `claude.exe` im `PATH`) im
+Headless-Modus auf. Es gilt die dort angemeldete claude.ai-Anmeldung; ein
+API-Schlüssel ist nicht nötig. Verwendet wird die schnellste Konfiguration:
+Effort `low`, keine Werkzeuge, MCP-Server, Einstellungsdateien oder
+Slash-Befehle, keine gespeicherte Sitzung und nur der Korrektur-Prompt.
+Prompt, Schutzbereiche und Prüfung des Ergebnisses sind dieselben wie bei Codex.
+Vorabkorrekturen laufen nur über Codex. Ohne Claude Code bleibt alles wie
+bisher; scheitert auch Haiku, zeigt die App den Codex-Fehler an.
 
-Das Backup ist aktiv, sobald die Benutzer-Umgebungsvariable `ANTHROPIC_API_KEY`
-gesetzt ist; die App liest sie beim Start. Ohne Schlüssel bleibt alles wie bisher.
-Scheitert auch Haiku, zeigt die App den Codex-Fehler an.
+Live-Prüfung: `CLF_RUN_LIVE=1` und `CLF_LIVE_BACKEND=claude` setzen und
+`native/build/Release/live_backend_probe.exe` starten.
 
 ## Vergleichsreferenz
 

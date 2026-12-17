@@ -33,8 +33,8 @@ public:
 private:
     struct Impl; std::unique_ptr<Impl> impl_;
 };
-// Claude Haiku over the Anthropic Messages API. Active only when the
-// ANTHROPIC_API_KEY environment variable is set; otherwise every call fails.
+// Claude Haiku through the signed-in Claude Code CLI (claude.ai subscription).
+// Active only when claude.exe is installed; otherwise every call fails.
 class ClaudeClient final : public IBackend {
 public:
     ClaudeClient();
