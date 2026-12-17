@@ -32,6 +32,15 @@ Prompt, Schutzbereiche und Prüfung des Ergebnisses sind dieselben wie bei Codex
 Vorabkorrekturen laufen nur über Codex. Ohne Claude Code bleibt alles wie
 bisher; scheitert auch Haiku, zeigt die App den Codex-Fehler an.
 
+Meldet Codex ein verbrauchtes Kontingent (`usageLimitExceeded`), schaltet die
+App in den Kontingent-Modus: Korrekturen gehen direkt an Haiku, Vorabkorrekturen
+ruhen, und ein Claude-Prozess wartet bereits gestartet auf die nächste Anfrage.
+Das spart den Start der CLI (rund 1 s) und belegt dafür etwa 115 MB RAM. Höchstens
+alle fünf Minuten fragt die App bei einer Korrektur im Hintergrund
+`account/rateLimits/read` ab; meldet Codex `ordinaryUsageAllowed`, korrigiert
+wieder Codex und der wartende Prozess wird beendet. Die Anzeige nennt jeweils den
+Anbieter, der korrigiert hat.
+
 Live-Prüfung: `CLF_RUN_LIVE=1` und `CLF_LIVE_BACKEND=claude` setzen und
 `native/build/Release/live_backend_probe.exe` starten.
 

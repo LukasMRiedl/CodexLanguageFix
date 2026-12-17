@@ -812,6 +812,12 @@ std::wstring finish_correction(const std::wstring& text, const std::function<std
     return *layout;
 }
 
+bool is_usage_limit(const json& error) {
+    if (!error.is_object()) return false;
+    const auto info = error.find("codexErrorInfo");
+    return info != error.end() && info->is_string() && info->get<std::string>() == "usageLimitExceeded";
+}
+
 json correction_output_schema() {
     return {
         {"type", "object"},
@@ -934,6 +940,7 @@ struct CodexClient::Impl {
         std::string message;
         std::string thread_id;
         bool tool_observed{};
+        bool usage_limit{};
         bool done{};
         std::string status{"failed"};
         bool has_start{};
@@ -1463,7 +1470,8 @@ struct CodexClient::Impl {
                     std::unique_lock lock(state->mutex);
                     if (state->done) {
                         validate_generation(session, generation);
-                        if (state->status != "completed") throw_app("LunaRequestFailed");
+                        if (state->status != "completed")
+                            throw_app(state->usage_limit ? "CodexUsageLimit" : "LunaRequestFailed");
                         if (state->tool_observed) throw_app("LunaUnexpectedTool");
                         if (state->message.empty()) throw_app("LunaInvalidResponse");
                         return state->message;
@@ -1615,6 +1623,19 @@ struct CodexClient::Impl {
             login_changed.notify_all();
             return;
         }
+        if (method == "error") {
+            if (!params.is_object()) return;
+            const auto turn = params.find("turnId");
+            const auto thread = params.find("threadId");
+            const auto error = params.find("error");
+            if (turn == params.end() || !turn->is_string() || thread == params.end() || !thread->is_string()
+                || error == params.end() || !is_usage_limit(*error)) return;
+            const auto state = get_turn_state(turn->get<std::string>(), thread->get<std::string>());
+            if (!state) return;
+            std::lock_guard lock(state->mutex);
+            state->usage_limit = true;
+            return;
+        }
         if (method == "item/agentMessage/delta") {
             if (!params.is_object()) return;
             const auto turn = params.find("turnId");
@@ -1665,10 +1686,12 @@ struct CodexClient::Impl {
             const auto state = get_turn_state(id->get<std::string>(), thread->get<std::string>());
             if (!state) return;
             const auto status = turn->find("status");
+            const auto error = turn->find("error");
             {
                 std::lock_guard lock(state->mutex);
                 state->status = status != turn->end() && status->is_string()
                     ? status->get<std::string>() : "failed";
+                if (error != turn->end() && is_usage_limit(*error)) state->usage_limit = true;
                 state->done = true;
             }
             state->changed.notify_all();
@@ -1787,6 +1810,16 @@ struct CodexClient::Impl {
         if (selection.effort != "low" || selection.service_tier != "priority") throw_app("LunaUnavailable");
         const auto elapsed = std::chrono::duration<double, std::milli>(Clock::now() - started).count();
         return Correction{{}, 0, elapsed, profile_display(selection)};
+    }
+
+    // The backend's own verdict; percentages and reset times are not used.
+    std::optional<bool> usage_allowed(std::stop_token stop) {
+        auto operation = enter_runtime(stop);
+        const auto result = request("account/rateLimits/read", json{{"excludeResetCreditDetails", true}}, stop,
+            Deadline::after(std::chrono::seconds(10)));
+        const auto allowed = result.is_object() ? result.find("ordinaryUsageAllowed") : result.end();
+        if (!result.is_object() || allowed == result.end() || !allowed->is_boolean()) return std::nullopt;
+        return allowed->get<bool>();
     }
 
     std::string profile() const {
@@ -1938,6 +1971,12 @@ Correction CodexClient::test_connection(std::stop_token stop) {
     return impl_->test_connection(stop);
 }
 
+std::optional<bool> CodexClient::usage_allowed(std::stop_token stop) {
+    if (!impl_) return std::nullopt;
+    try { return impl_->usage_allowed(stop); }
+    catch (const DeadlineExceeded&) { return std::nullopt; }
+}
+
 std::string CodexClient::profile() const {
     return impl_ ? impl_->profile() : std::string{};
 }
@@ -1975,16 +2014,29 @@ struct OwnedHandle {
     void reset() { if (value && value != INVALID_HANDLE_VALUE) CloseHandle(value); value = nullptr; }
 };
 
-// Runs one headless Claude Code request with the signed-in claude.ai
-// subscription and returns its JSON result line.
-std::string run_claude(const std::wstring& executable, const std::wstring& arguments,
-    const std::string& input, std::stop_token stop, const Deadline& deadline) {
+// One headless Claude Code process using the signed-in claude.ai subscription.
+// It reads a single stream-json request, so it can be started ahead of time.
+struct ClaudeProcess {
+    OwnedHandle process, input, output;
+    ClaudeProcess() = default;
+    ClaudeProcess(const ClaudeProcess&) = delete;
+    ClaudeProcess& operator=(const ClaudeProcess&) = delete;
+    ~ClaudeProcess() {
+        if (!process.value) return;
+        if (WaitForSingleObject(process.value, 0) == WAIT_TIMEOUT) TerminateProcess(process.value, 1);
+        WaitForSingleObject(process.value, 2000);
+    }
+    bool running() const { return process.value && WaitForSingleObject(process.value, 0) == WAIT_TIMEOUT; }
+};
+
+std::unique_ptr<ClaudeProcess> start_claude(const std::wstring& executable, const std::wstring& arguments) {
     SECURITY_ATTRIBUTES attributes{sizeof(attributes), nullptr, TRUE};
-    OwnedHandle child_stdin, parent_stdin, parent_stdout, child_stdout, child_stderr;
-    if (!CreatePipe(&parent_stdout.value, &child_stdout.value, &attributes, 0)
-        || !SetHandleInformation(parent_stdout.value, HANDLE_FLAG_INHERIT, 0)
-        || !CreatePipe(&child_stdin.value, &parent_stdin.value, &attributes, 0)
-        || !SetHandleInformation(parent_stdin.value, HANDLE_FLAG_INHERIT, 0))
+    auto started = std::make_unique<ClaudeProcess>();
+    OwnedHandle child_stdin, child_stdout, child_stderr;
+    if (!CreatePipe(&started->output.value, &child_stdout.value, &attributes, 0)
+        || !SetHandleInformation(started->output.value, HANDLE_FLAG_INHERIT, 0)
+        || !CreatePipe(&child_stdin.value, &started->input.value, &attributes, 0)
+        || !SetHandleInformation(started->input.value, HANDLE_FLAG_INHERIT, 0))
         throw_app("LunaRequestFailed");
     child_stderr.value = CreateFileW(L"NUL", GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE,
         &attributes, OPEN_EXISTING, 0, nullptr);
@@ -2012,70 +2064,106 @@ std::string run_claude(const std::wstring& executable, const std::wstring& argum
     std::wstring command = quote_windows_argument(executable) + arguments;
     const auto directory = application_directory();
     PROCESS_INFORMATION info{};
-    const BOOL created = CreateProcessW(executable.c_str(), command.data(), nullptr, nullptr, TRUE,
+    if (!CreateProcessW(executable.c_str(), command.data(), nullptr, nullptr, TRUE,
         CREATE_NO_WINDOW | CREATE_UNICODE_ENVIRONMENT | EXTENDED_STARTUPINFO_PRESENT,
-        nullptr, directory.c_str(), &startup.StartupInfo, &info);
-    child_stdin.reset(); child_stdout.reset(); child_stderr.reset();
-    if (!created) throw_app("LunaRequestFailed");
+        nullptr, directory.c_str(), &startup.StartupInfo, &info)) throw_app("LunaRequestFailed");
     CloseHandle(info.hThread);
-    OwnedHandle process; process.value = info.hProcess;
-    // A writer thread keeps a child that never reads stdin from blocking us.
-    std::jthread writer([&input, handle = std::exchange(parent_stdin.value, nullptr)] {
+    started->process.value = info.hProcess;
+    return started;
+}
+
+// Sends one request and returns the JSON "result" line.
+std::string exchange_claude(ClaudeProcess& child, const std::string& request,
+    std::stop_token stop, const Deadline& deadline) {
+    // A writer thread keeps a child that never reads stdin from blocking us;
+    // the child is terminated before the writer joins.
+    std::jthread writer([&request, handle = std::exchange(child.input.value, nullptr)] {
         DWORD written = 0;
         std::size_t offset = 0;
-        while (offset < input.size() && WriteFile(handle, input.data() + offset,
-            static_cast<DWORD>((std::min<std::size_t>)(input.size() - offset, 1u << 16)), &written, nullptr))
+        while (offset < request.size() && WriteFile(handle, request.data() + offset,
+            static_cast<DWORD>((std::min<std::size_t>)(request.size() - offset, 1u << 16)), &written, nullptr))
             offset += written;
         CloseHandle(handle);
     });
-    // Declared after the writer so the child is gone before the writer joins.
-    struct Terminate {
-        HANDLE process;
-        ~Terminate() {
-            if (WaitForSingleObject(process, 0) == WAIT_TIMEOUT) TerminateProcess(process, 1);
-            WaitForSingleObject(process, 2000);
-        }
-    } terminate{process.value};
+    struct Stop {
+        ClaudeProcess& child;
+        ~Stop() { if (child.running()) TerminateProcess(child.process.value, 1); }
+    } stop_child{child};
 
-    std::string output;
+    std::string pending;
     while (true) {
         check_cancel(stop, deadline);
         DWORD available = 0;
-        if (!PeekNamedPipe(parent_stdout.value, nullptr, 0, nullptr, &available, nullptr)) break;
+        if (!PeekNamedPipe(child.output.value, nullptr, 0, nullptr, &available, nullptr)) break;
         if (available == 0) {
-            if (WaitForSingleObject(process.value, 5) == WAIT_OBJECT_0) {
-                if (!PeekNamedPipe(parent_stdout.value, nullptr, 0, nullptr, &available, nullptr) || available == 0) break;
-            }
+            if (WaitForSingleObject(child.process.value, 5) == WAIT_OBJECT_0
+                && (!PeekNamedPipe(child.output.value, nullptr, 0, nullptr, &available, nullptr) || available == 0))
+                break;
             continue;
         }
-        if (output.size() + available > 4u * 1024 * 1024) throw_app("LunaInvalidResponse");
-        const auto offset = output.size();
-        output.resize(offset + available);
+        if (pending.size() + available > 4u * 1024 * 1024) throw_app("LunaInvalidResponse");
+        const auto offset = pending.size();
+        pending.resize(offset + available);
         DWORD read = 0;
-        if (!ReadFile(parent_stdout.value, output.data() + offset, available, &read, nullptr)) break;
-        output.resize(offset + read);
+        if (!ReadFile(child.output.value, pending.data() + offset, available, &read, nullptr)) break;
+        pending.resize(offset + read);
+        for (std::size_t end; (end = pending.find('\n')) != std::string::npos; pending.erase(0, end + 1)) {
+            const auto line = pending.substr(0, end);
+            json message;
+            try { message = json::parse(line); }
+            catch (...) { continue; }
+            if (message.is_object() && message.value("type", std::string{}) == "result") return line;
+        }
     }
-    DWORD exit_code = 1;
-    WaitForSingleObject(process.value, 2000);
-    if (!GetExitCodeProcess(process.value, &exit_code) || exit_code != 0) throw_app("LunaRequestFailed");
-    return output;
+    throw_app("LunaRequestFailed");
 }
 } // namespace
 
 struct ClaudeClient::Impl {
     std::wstring executable = find_claude_executable();
     std::wstring arguments;
+    std::mutex standby_mutex;
+    bool standby{};
+    std::unique_ptr<ClaudeProcess> ready;
 
     Impl() {
         // Fastest configuration: Haiku at low effort, no tools, MCP servers,
         // settings, slash commands or saved session; only the proofreading prompt.
         arguments = L" -p --model " + utf16(kClaudeModel) + L" --effort low --tools \"\" --strict-mcp-config"
-            L" --setting-sources \"\" --no-session-persistence --disable-slash-commands --output-format json"
+            L" --setting-sources \"\" --no-session-persistence --disable-slash-commands"
+            L" --input-format stream-json --output-format stream-json --verbose"
             L" --system-prompt " + quote_windows_argument(utf16(std::string(kBaselinePrompt)))
             + L" --json-schema " + quote_windows_argument(utf16(correction_output_schema().dump()));
     }
 
     bool available() const { return !executable.empty(); }
+
+    void set_standby(bool enabled) {
+        std::unique_ptr<ClaudeProcess> released;
+        std::lock_guard lock(standby_mutex);
+        standby = enabled && available();
+        if (!standby) { released = std::move(ready); return; }
+        if (!ready || !ready->running()) {
+            try { ready = start_claude(executable, arguments); }
+            catch (const AppError&) { ready.reset(); }
+        }
+    }
+
+    // Uses the waiting process when there is one and starts its successor at
+    // once, so the successor initializes while this request runs.
+    std::unique_ptr<ClaudeProcess> take() {
+        std::unique_ptr<ClaudeProcess> taken;
+        {
+            std::lock_guard lock(standby_mutex);
+            if (ready && ready->running()) taken = std::move(ready);
+            ready.reset();
+            if (standby) {
+                try { ready = start_claude(executable, arguments); }
+                catch (const AppError&) {}
+            }
+        }
+        return taken ? std::move(taken) : start_claude(executable, arguments);
+    }
 
     Correction correct(const std::wstring& text, std::stop_token stop) {
         if (text.empty()) return Correction{text, 0, 0.0, {}};
@@ -2086,10 +2174,13 @@ struct ClaudeClient::Impl {
         const auto deadline = Deadline::after(std::chrono::seconds(60));
         const auto protected_text = ProtectedText::create(text);
         const auto input = json{{"source_text", utf8(protected_text.text)}}.dump(-1, ' ', false);
+        const auto request = json{{"type", "user"}, {"message", {{"role", "user"}, {"content", input}}}}
+            .dump(-1, ' ', false) + "\n";
         try {
             const auto layout = finish_correction(text, [&] {
+                const auto child = take();
                 return restore_response(text, protected_text,
-                    structured_output(run_claude(executable, arguments, input, stop, deadline)));
+                    structured_output(exchange_claude(*child, request, stop, deadline)));
             }, stop, deadline);
             const auto elapsed = std::chrono::duration<double, std::milli>(Clock::now() - started).count();
             return Correction{layout, layout == text ? 0 : 1, elapsed, std::string(kClaudeModel) + "/low/claude-code"};
@@ -2114,6 +2205,7 @@ struct ClaudeClient::Impl {
 ClaudeClient::ClaudeClient() : impl_(std::make_unique<Impl>()) {}
 ClaudeClient::~ClaudeClient() = default;
 bool ClaudeClient::available() const { return impl_->available(); }
+void ClaudeClient::set_standby(bool enabled) { impl_->set_standby(enabled); }
 void ClaudeClient::warm_up(std::stop_token) {}
 Correction ClaudeClient::correct(const std::wstring& text, std::stop_token stop) { return impl_->correct(text, stop); }
 Correction ClaudeClient::prepare(const std::wstring& text, std::stop_token stop) { return correct(text, stop); }
@@ -2123,20 +2215,75 @@ Correction ClaudeClient::test_connection(std::stop_token) {
     return Correction{{}, 0, 0.0, kClaudeModel};
 }
 
+FallbackBackend::FallbackBackend(IBackend& primary, IBackend& backup, FallbackHooks hooks)
+    : primary_(primary), backup_(backup), hooks_(std::move(hooks)) {}
+
+FallbackBackend::~FallbackBackend() {
+    checker_ = {};
+    set_limited(false);
+}
+
+bool FallbackBackend::usage_limited() const {
+    std::lock_guard lock(mutex_);
+    return limited_;
+}
+
+void FallbackBackend::set_limited(bool limited) {
+    {
+        std::lock_guard lock(mutex_);
+        if (limited_ == limited) return;
+        limited_ = limited;
+        last_check_ = std::chrono::steady_clock::now();
+    }
+    if (hooks_.standby) hooks_.standby(limited);
+}
+
+// Asks the primary in the background, so a correction never waits for it.
+void FallbackBackend::schedule_recovery_check() {
+    if (!hooks_.usage_allowed) return;
+    std::lock_guard lock(mutex_);
+    const auto now = std::chrono::steady_clock::now();
+    if (!limited_ || checking_ || now - last_check_ < hooks_.recheck_interval) return;
+    last_check_ = now;
+    checking_ = true;
+    if (checker_.joinable()) checker_.join();
+    checker_ = std::jthread([this](std::stop_token stop) {
+        std::optional<bool> allowed;
+        try { allowed = hooks_.usage_allowed(stop); }
+        catch (...) {}
+        if (allowed == true && !stop.stop_requested()) set_limited(false);
+        std::lock_guard done(mutex_);
+        checking_ = false;
+    });
+}
+
 void FallbackBackend::warm_up(std::stop_token stop) { primary_.warm_up(stop); }
 
 Correction FallbackBackend::correct(const std::wstring& text, std::stop_token stop) {
+    if (usage_limited()) {
+        schedule_recovery_check();
+        try { return backup_.correct(text, stop); }
+        catch (const AppError&) {
+            if (stop.stop_requested()) throw;
+            throw AppError("CodexUsageLimit");
+        }
+    }
     try {
         return primary_.correct(text, stop);
     } catch (const AppError& primary_error) {
         if (stop.stop_requested()) throw;
+        if (primary_error.key == "CodexUsageLimit") set_limited(true);
         try { return backup_.correct(text, stop); }
         catch (const AppError&) { throw primary_error; }
     }
 }
 
-// Preparation is speculative, so it never spends backup requests.
-Correction FallbackBackend::prepare(const std::wstring& text, std::stop_token stop) { return primary_.prepare(text, stop); }
+// Preparation is speculative, so it never spends backup requests, and it
+// leaves Codex alone while its usage limit is reached.
+Correction FallbackBackend::prepare(const std::wstring& text, std::stop_token stop) {
+    if (usage_limited()) throw AppError("CodexUsageLimit");
+    return primary_.prepare(text, stop);
+}
 void FallbackBackend::connect(std::stop_token stop) { primary_.connect(stop); }
 Correction FallbackBackend::test_connection(std::stop_token stop) { return primary_.test_connection(stop); }
 

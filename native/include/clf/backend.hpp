@@ -1,6 +1,10 @@
 #pragma once
 #include "ports.hpp"
+#include <chrono>
 #include <memory>
+#include <mutex>
+#include <optional>
+#include <thread>
 #include <stop_token>
 #include <functional>
 #include <string_view>
@@ -27,6 +31,8 @@ public:
     Correction prepare(const std::wstring& text, std::stop_token stop = {}) override;
     void connect(std::stop_token stop = {}) override;
     Correction test_connection(std::stop_token stop = {}) override;
+    // ordinaryUsageAllowed from account/rateLimits/read; nullopt when unknown.
+    std::optional<bool> usage_allowed(std::stop_token stop = {});
     std::string profile() const;
     CodexDiagnostics diagnostics() const;
     void close();
@@ -41,6 +47,8 @@ public:
     ~ClaudeClient();
     ClaudeClient(const ClaudeClient&) = delete;
     bool available() const;
+    // Keeps one started CLI process waiting for the next request.
+    void set_standby(bool enabled);
     void warm_up(std::stop_token stop = {}) override;
     Correction correct(const std::wstring& text, std::stop_token stop = {}) override;
     Correction prepare(const std::wstring& text, std::stop_token stop = {}) override;
@@ -49,19 +57,38 @@ public:
 private:
     struct Impl; std::unique_ptr<Impl> impl_;
 };
+struct FallbackHooks {
+    // The primary's own verdict whether its usage limit allows requests again.
+    std::function<std::optional<bool>(std::stop_token)> usage_allowed;
+    // Called with true when the usage limit is reached and false when it is lifted.
+    std::function<void(bool)> standby;
+    std::chrono::milliseconds recheck_interval{std::chrono::minutes(5)};
+};
 // Corrects with the primary backend and retries a failed correction once with
-// the backup. When the backup fails as well, the primary error is reported.
+// the backup. While the primary reports its usage limit ("CodexUsageLimit"),
+// corrections go straight to the backup until the primary allows usage again.
+// When the backup fails as well, the primary error is reported.
 class FallbackBackend final : public IBackend {
 public:
-    FallbackBackend(IBackend& primary, IBackend& backup) : primary_(primary), backup_(backup) {}
+    FallbackBackend(IBackend& primary, IBackend& backup, FallbackHooks hooks = {});
+    ~FallbackBackend();
+    bool usage_limited() const;
     void warm_up(std::stop_token stop = {}) override;
     Correction correct(const std::wstring& text, std::stop_token stop = {}) override;
     Correction prepare(const std::wstring& text, std::stop_token stop = {}) override;
     void connect(std::stop_token stop = {}) override;
     Correction test_connection(std::stop_token stop = {}) override;
 private:
+    void set_limited(bool limited);
+    void schedule_recovery_check();
     IBackend& primary_;
     IBackend& backup_;
+    FallbackHooks hooks_;
+    mutable std::mutex mutex_;
+    bool limited_{};
+    bool checking_{};
+    std::chrono::steady_clock::time_point last_check_{};
+    std::jthread checker_;
 };
 std::wstring application_directory();
 Settings parse_settings_json(std::string_view json_bytes);

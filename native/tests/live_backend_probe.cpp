@@ -267,14 +267,20 @@ json run_claude_probe() {
     if (!client.available()) throw ProbeFailure{"claude", "claude_cli_available"};
     const std::wstring source = L"Ich weis nicht ob das stimmt, aber die Kinder spielt draussen.\nSiehe `src/main.cpp`.";
     json runs = json::array();
-    for (int run = 0; run < 2; ++run) {
+    for (int run = 0; run < 3; ++run) {
+        if (run == 1) {
+            client.set_standby(true);
+            std::this_thread::sleep_for(std::chrono::seconds(8));
+        }
         const auto result = client.correct(source);
         if (result.text.find(L"`src/main.cpp`") == std::wstring::npos) throw ProbeFailure{"claude", "protected_span"};
         if (result.text.find(L"spielen") == std::wstring::npos || result.text.find(L"wei\u00df") == std::wstring::npos)
             throw ProbeFailure{"claude", "corrected"};
         if (newline_count(result.text) != 1) throw ProbeFailure{"claude", "layout"};
-        runs.push_back({{"elapsedMs", result.elapsed_ms}, {"profile", result.profile}});
+        runs.push_back({{"elapsedMs", result.elapsed_ms}, {"standby", run > 0}, {"profile", result.profile}});
+        if (run == 1) std::this_thread::sleep_for(std::chrono::seconds(8));
     }
+    client.set_standby(false);
     return {{"status", "passed"}, {"backend", "claude"}, {"runs", runs}};
 }
 

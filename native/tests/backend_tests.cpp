@@ -11,6 +11,7 @@
 #include <fstream>
 #include <functional>
 #include <iostream>
+#include <mutex>
 #include <stop_token>
 #include <stdexcept>
 #include <string>
@@ -381,6 +382,40 @@ void test_fallback_backend() {
     try { fallback.correct(L"x", cancelled.get_token()); require(false, "cancelled must throw"); }
     catch (const clf::AppError&) {}
     require(backup.corrections == before, "no backup after cancellation");
+
+    stage("fallback.usage_limit");
+    ScriptedBackend codex, claude;
+    std::mutex standby_mutex;
+    std::vector<bool> standby;
+    std::atomic<bool> allowed{false};
+    clf::FallbackBackend limited(codex, claude, clf::FallbackHooks{
+        [&](std::stop_token) { return std::optional<bool>(allowed.load()); },
+        [&](bool on) { std::lock_guard lock(standby_mutex); standby.push_back(on); },
+        0ms});
+    codex.answer = failing("CodexUsageLimit"); claude.answer = fixed("claude");
+    require(limited.correct(L"x").profile == "claude", "backup after usage limit");
+    require(limited.usage_limited(), "usage limit mode entered");
+    const int codex_calls = codex.corrections;
+    require(limited.correct(L"x").profile == "claude", "backup while limited");
+    require(codex.corrections == codex_calls, "Codex skipped while limited");
+    try { limited.prepare(L"x"); require(false, "prepare while limited must throw"); }
+    catch (const clf::AppError& error) { require(error.key == "CodexUsageLimit", "prepare reports usage limit"); }
+    require(codex.preparations == 0 && claude.preparations == 0, "no preparation while limited");
+    claude.answer = failing("LunaRequestFailed");
+    try { limited.correct(L"x"); require(false, "limited double failure must throw"); }
+    catch (const clf::AppError& error) { require(error.key == "CodexUsageLimit", "usage limit reported"); }
+    claude.answer = fixed("claude");
+    allowed = true;
+    limited.correct(L"x");
+    const auto end = std::chrono::steady_clock::now() + 5s;
+    while (limited.usage_limited() && std::chrono::steady_clock::now() < end) std::this_thread::sleep_for(10ms);
+    require(!limited.usage_limited(), "usage limit lifted");
+    {
+        std::lock_guard lock(standby_mutex);
+        require(standby == std::vector<bool>{true, false}, "standby follows usage limit");
+    }
+    codex.answer = fixed("codex");
+    require(limited.correct(L"x").profile == "codex", "Codex used again");
 }
 
 int wmain(int argc, wchar_t** argv) {

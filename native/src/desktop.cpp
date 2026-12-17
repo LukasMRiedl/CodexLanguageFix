@@ -1423,7 +1423,12 @@ public:
     composer = std::make_unique<ComposerClient>();
     backend = std::make_unique<CodexClient>();
     claude = std::make_unique<ClaudeClient>();
-    fallback = std::make_unique<FallbackBackend>(*backend, *claude);
+    fallback = std::make_unique<FallbackBackend>(
+        *backend, *claude,
+        FallbackHooks{[this](std::stop_token stop) {
+                        return backend->usage_allowed(stop);
+                      },
+                      [this](bool limited) { claude->set_standby(limited); }});
     controller =
         std::make_unique<Controller>(*composer, *fallback, settings, [this] {
           if (!shuttingDown)

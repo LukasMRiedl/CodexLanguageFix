@@ -75,6 +75,7 @@ inline const std::map<std::string,std::string> english_texts = {
  {"LunaUnexpectedTool","Codex attempted an operation outside text correction. The response was rejected."},
  {"LunaInvalidResponse","Codex returned an invalid or unsafe correction. The prompt was not changed."},
  {"LunaTimeout","Codex did not complete the correction within 60 seconds."},
+ {"CodexUsageLimit","The Codex usage limit has been reached, and Claude could not complete the correction. The prompt was not changed."},
 };
 inline const std::map<std::string,std::string> german_texts = {
  {"FirstRunHeading","Ein-Klick-Korrektur f\u00fcr Codex"},
@@ -149,5 +150,6 @@ inline const std::map<std::string,std::string> german_texts = {
  {"LunaUnexpectedTool","Codex hat eine Aktion au\u00dferhalb der Textkorrektur versucht. Die Antwort wurde verworfen."},
  {"LunaInvalidResponse","Codex hat eine ung\u00fcltige oder unsichere Korrektur geliefert. Der Prompt wurde nicht ver\u00e4ndert."},
  {"LunaTimeout","Codex hat die Korrektur nicht innerhalb von 60 Sekunden abgeschlossen."},
+ {"CodexUsageLimit","Das Codex-Kontingent ist verbraucht, und Claude konnte die Korrektur nicht abschlie\u00dfen. Der Prompt wurde nicht ver\u00e4ndert."},
 };
 }

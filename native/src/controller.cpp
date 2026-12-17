@@ -27,10 +27,13 @@ bool unusable(const std::string &key) {
   return key == "OpenAiLoginRequired" || key == "LunaUnavailable" ||
          key == "CodexNotInstalled" || key == "CodexAppServerStartFailed";
 }
-std::wstring count_message(int count) {
+std::wstring provider_name(const std::string &profile) {
+  return profile.rfind("claude", 0) == 0 ? L"Claude" : L"Codex";
+}
+std::wstring count_message(int count, const std::wstring &provider) {
   return translate(count == 1 ? "ChangeCountOne" : "ChangeCountMany",
                    {std::to_wstring(count)}) +
-         L" · Codex";
+         L" · " + provider;
 }
 } // namespace
 struct Controller::Impl {
@@ -69,6 +72,7 @@ struct Controller::Impl {
     Snapshot snapshot;
     std::wstring original, corrected;
     int changes;
+    std::wstring provider;
   };
   std::optional<Undo> undo_state;
 
@@ -270,7 +274,7 @@ struct Controller::Impl {
     else if (busy)
       label = translate("Checking");
     else if (can_undo)
-      label = count_message(undo_state->changes);
+      label = count_message(undo_state->changes, undo_state->provider);
     {
       std::lock_guard lock(view_mutex);
       if (generation != focus_generation.load())
@@ -430,15 +434,19 @@ struct Controller::Impl {
                   throw AppError("WriteRejected");
                 }
                 if (outcome.text == snapshot.text) {
-                  message(translate("NoChangesFoundProvider", {L"Codex"}),
+                  message(translate("NoChangesFoundProvider",
+                                    {provider_name(outcome.profile)}),
                           &snapshot);
                 } else {
                   auto corrected = *active;
                   corrected.text = outcome.text;
                   suppress(corrected);
                   undo_state = Undo{*active, snapshot.text, outcome.text,
-                                    outcome.change_count};
-                  message(count_message(outcome.change_count), &snapshot);
+                                    outcome.change_count,
+                                    provider_name(outcome.profile)};
+                  message(count_message(outcome.change_count,
+                                        provider_name(outcome.profile)),
+                          &snapshot);
                 }
               } catch (const AppError &e) {
                 message(translate(e.key, e.args), &snapshot);
