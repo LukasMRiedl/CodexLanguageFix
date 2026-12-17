@@ -340,6 +340,49 @@ void test_enabled_apps_setting() {
 }
 }
 
+struct ScriptedBackend final : clf::IBackend {
+    std::function<clf::Correction(const std::wstring&)> answer;
+    int corrections{}, preparations{};
+    void warm_up(std::stop_token) override {}
+    clf::Correction correct(const std::wstring& text, std::stop_token) override { ++corrections; return answer(text); }
+    clf::Correction prepare(const std::wstring& text, std::stop_token) override { ++preparations; return answer(text); }
+    void connect(std::stop_token) override {}
+    clf::Correction test_connection(std::stop_token) override { return {}; }
+};
+
+void test_fallback_backend() {
+    stage("fallback.backend");
+    auto fixed = [](const char* profile) {
+        return [profile](const std::wstring&) { return clf::Correction{L"fixed", 1, 0.0, profile}; };
+    };
+    auto failing = [](const char* key) {
+        return [key](const std::wstring&) -> clf::Correction { throw clf::AppError(key); };
+    };
+    ScriptedBackend primary, backup;
+    clf::FallbackBackend fallback(primary, backup);
+
+    primary.answer = fixed("codex"); backup.answer = fixed("claude");
+    require(fallback.correct(L"x").profile == "codex", "primary result used");
+    require(backup.corrections == 0, "backup unused while primary works");
+
+    primary.answer = failing("LunaTimeout");
+    require(fallback.correct(L"x").profile == "claude", "backup result after primary failure");
+
+    backup.answer = failing("LunaRequestFailed");
+    try { fallback.correct(L"x"); require(false, "double failure must throw"); }
+    catch (const clf::AppError& error) { require(error.key == "LunaTimeout", "primary error reported"); }
+
+    try { fallback.prepare(L"x"); require(false, "prepare must not fall back"); }
+    catch (const clf::AppError& error) { require(error.key == "LunaTimeout", "prepare uses primary only"); }
+    require(backup.preparations == 0 && backup.corrections == 2, "no speculative backup requests");
+
+    std::stop_source cancelled; cancelled.request_stop();
+    const int before = backup.corrections;
+    try { fallback.correct(L"x", cancelled.get_token()); require(false, "cancelled must throw"); }
+    catch (const clf::AppError&) {}
+    require(backup.corrections == before, "no backup after cancellation");
+}
+
 int wmain(int argc, wchar_t** argv) {
     if (argc != 2) return 2;
     std::error_code executable_path_error;
@@ -355,6 +398,7 @@ int wmain(int argc, wchar_t** argv) {
     try {
         clf::set_language("en");
         test_enabled_apps_setting();
+        test_fallback_backend();
         clf::CodexClient client(executable, directory);
 
         stage("main.warm_up");

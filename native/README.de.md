@@ -19,6 +19,18 @@ Feld bereit ist. Ausgelöst wird sie über das eingestellte Tastenkürzel.
 LearnHarness wird wie jede andere App behandelt. Ein lokaler Fork, der über
 `electron.exe` läuft, erscheint im Menü als eigene App.
 
+## Claude Haiku als Backup
+
+Scheitert eine Korrektur über Codex, versucht die App sie einmal mit Claude Haiku
+(`claude-haiku-5-5`) über die Anthropic-API. Verwendet wird die schnellste
+Konfiguration: ohne Thinking, Effort `low`, eine nicht gestreamte Antwort über
+eine wiederverwendete HTTP/2-Verbindung. Prompt, Schutzbereiche und Prüfung des
+Ergebnisses sind dieselben wie bei Codex. Vorabkorrekturen laufen nur über Codex.
+
+Das Backup ist aktiv, sobald die Benutzer-Umgebungsvariable `ANTHROPIC_API_KEY`
+gesetzt ist; die App liest sie beim Start. Ohne Schlüssel bleibt alles wie bisher.
+Scheitert auch Haiku, zeigt die App den Codex-Fehler an.
+
 ## Vergleichsreferenz
 
 Die C#-Quellen unter `src/` und deren Tests bleiben als Vergleichsreferenz erhalten.

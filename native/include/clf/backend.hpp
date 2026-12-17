@@ -33,6 +33,36 @@ public:
 private:
     struct Impl; std::unique_ptr<Impl> impl_;
 };
+// Claude Haiku over the Anthropic Messages API. Active only when the
+// ANTHROPIC_API_KEY environment variable is set; otherwise every call fails.
+class ClaudeClient final : public IBackend {
+public:
+    ClaudeClient();
+    ~ClaudeClient();
+    ClaudeClient(const ClaudeClient&) = delete;
+    bool available() const;
+    void warm_up(std::stop_token stop = {}) override;
+    Correction correct(const std::wstring& text, std::stop_token stop = {}) override;
+    Correction prepare(const std::wstring& text, std::stop_token stop = {}) override;
+    void connect(std::stop_token stop = {}) override;
+    Correction test_connection(std::stop_token stop = {}) override;
+private:
+    struct Impl; std::unique_ptr<Impl> impl_;
+};
+// Corrects with the primary backend and retries a failed correction once with
+// the backup. When the backup fails as well, the primary error is reported.
+class FallbackBackend final : public IBackend {
+public:
+    FallbackBackend(IBackend& primary, IBackend& backup) : primary_(primary), backup_(backup) {}
+    void warm_up(std::stop_token stop = {}) override;
+    Correction correct(const std::wstring& text, std::stop_token stop = {}) override;
+    Correction prepare(const std::wstring& text, std::stop_token stop = {}) override;
+    void connect(std::stop_token stop = {}) override;
+    Correction test_connection(std::stop_token stop = {}) override;
+private:
+    IBackend& primary_;
+    IBackend& backup_;
+};
 std::wstring application_directory();
 Settings parse_settings_json(std::string_view json_bytes);
 Settings load_settings();

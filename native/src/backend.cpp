@@ -7,6 +7,7 @@
 #include <shellapi.h>
 #include <objbase.h>
 #include <xmllite.h>
+#include <winhttp.h>
 
 #include <nlohmann/json.hpp>
 
@@ -42,6 +43,7 @@
 #pragma comment(lib, "xmllite.lib")
 #pragma comment(lib, "ole32.lib")
 #pragma comment(lib, "shell32.lib")
+#pragma comment(lib, "winhttp.lib")
 
 namespace clf {
 namespace {
@@ -777,6 +779,50 @@ bool has_unexpected_control(std::wstring_view text) {
     return false;
 }
 
+// Shared by every model backend: the raw JSON reply must carry a complete,
+// restorable "corrected_text" for the protected source.
+std::wstring restore_response(const std::wstring& text, const ProtectedText& protected_text, const std::string& raw) {
+    json response;
+    try { response = json::parse(raw); }
+    catch (...) { throw_app("LunaInvalidResponse"); }
+    if (!response.is_object()) throw_app("LunaInvalidResponse");
+    const auto corrected = response.find("corrected_text");
+    if (corrected == response.end() || !corrected->is_string()) throw_app("LunaInvalidResponse");
+    std::wstring corrected_text;
+    try { corrected_text = utf16(corrected->get<std::string>()); }
+    catch (...) { throw_app("LunaInvalidResponse"); }
+    const auto max_length = (std::max<std::size_t>)(1000, text.size() * 2 + 500);
+    if (corrected_text.size() > max_length) throw_app("LunaInvalidResponse");
+    const auto restored = protected_text.restore(corrected_text);
+    if (!restored || has_unexpected_control(*restored)) throw_app("LunaInvalidResponse");
+    return *restored;
+}
+
+std::wstring finish_correction(const std::wstring& text, const std::function<std::wstring()>& attempt,
+    std::stop_token stop, const Deadline& deadline) {
+    auto restored = attempt();
+    if (!repeated_sentences_preserved(text, restored)) {
+        check_cancel(stop, deadline);
+        restored = attempt();
+        if (!repeated_sentences_preserved(text, restored)) throw_app("LunaInvalidResponse");
+    }
+    check_cancel(stop, deadline);
+    const auto layout = restore_layout(text, restored);
+    if (!layout || !structure_preserved(text, *layout) || has_unexpected_control(*layout))
+        throw_app("LunaInvalidResponse");
+    if (!make_edit_plan(text, *layout)) throw_app("LunaInvalidResponse");
+    return *layout;
+}
+
+json correction_output_schema() {
+    return {
+        {"type", "object"},
+        {"additionalProperties", false},
+        {"required", json::array({"corrected_text"})},
+        {"properties", {{"corrected_text", {{"type", "string"}}}}}
+    };
+}
+
 bool parse_version_text(std::string_view model, std::vector<std::string>& parts) {
     constexpr std::string_view prefix = "gpt-";
     constexpr std::string_view suffix = "-luna";
@@ -1390,12 +1436,7 @@ struct CodexClient::Impl {
         std::uint64_t start_ticket{};
         try {
             validate_generation(session, generation);
-            const json schema = {
-                {"type", "object"},
-                {"additionalProperties", false},
-                {"required", json::array({"corrected_text"})},
-                {"properties", {{"corrected_text", {{"type", "string"}}}}}
-            };
+            const json schema = correction_output_schema();
             const json params = {
                 {"threadId", thread_id},
                 {"input", json::array({json{{"type", "text"}, {"text", input_json}}})},
@@ -1724,42 +1765,15 @@ struct CodexClient::Impl {
             const CorrectionProfile profile = make_profile(selection);
             const auto generation = current_generation_for(session, selection);
 
-            auto one_attempt = [&]() -> std::wstring {
-                const auto raw = run_turn(session, generation, profile, input_json, stop, deadline);
-                json response;
-                try { response = json::parse(raw); }
-                catch (...) { throw_app("LunaInvalidResponse"); }
-                if (!response.is_object()) throw_app("LunaInvalidResponse");
-                const auto corrected = response.find("corrected_text");
-                if (corrected == response.end() || !corrected->is_string()) throw_app("LunaInvalidResponse");
-                const auto corrected_utf8 = corrected->get<std::string>();
-                std::wstring corrected_text;
-                try { corrected_text = utf16(corrected_utf8); }
-                catch (...) { throw_app("LunaInvalidResponse"); }
-                const auto max_length = (std::max<std::size_t>)(1000, text.size() * 2 + 500);
-                if (corrected_text.size() > max_length) throw_app("LunaInvalidResponse");
-                const auto restored = protected_text.restore(corrected_text);
-                if (!restored || has_unexpected_control(*restored)) throw_app("LunaInvalidResponse");
-                return *restored;
-            };
-
-            auto restored = one_attempt();
-            if (!repeated_sentences_preserved(text, restored)) {
-                check_cancel(stop, deadline);
-                restored = one_attempt();
-                if (!repeated_sentences_preserved(text, restored)) throw_app("LunaInvalidResponse");
-            }
-            check_cancel(stop, deadline);
-            const auto layout = restore_layout(text, restored);
-            if (!layout || !structure_preserved(text, *layout) || has_unexpected_control(*layout))
-                throw_app("LunaInvalidResponse");
-            const auto plan = make_edit_plan(text, *layout);
-            if (!plan) throw_app("LunaInvalidResponse");
-            const int change_count = *layout == text ? 0 : 1;
-            correction_cache.set(key, CachedCorrection{*layout, change_count});
+            const auto layout = finish_correction(text, [&] {
+                return restore_response(text, protected_text,
+                    run_turn(session, generation, profile, input_json, stop, deadline));
+            }, stop, deadline);
+            const int change_count = layout == text ? 0 : 1;
+            correction_cache.set(key, CachedCorrection{layout, change_count});
             report("correction_completed");
             const auto elapsed = std::chrono::duration<double, std::milli>(Clock::now() - started).count();
-            return Correction{*layout, change_count, elapsed, display};
+            return Correction{layout, change_count, elapsed, display};
         } catch (const DeadlineExceeded&) {
             throw_app("LunaTimeout");
         }
@@ -1937,5 +1951,163 @@ CodexDiagnostics CodexClient::diagnostics() const {
 void CodexClient::close() {
     if (impl_) impl_->close();
 }
+
+namespace {
+constexpr char kClaudeModel[] = "claude-haiku-5-5";
+
+struct InternetHandle {
+    HINTERNET value{};
+    InternetHandle() = default;
+    explicit InternetHandle(HINTERNET handle) : value(handle) {}
+    InternetHandle(const InternetHandle&) = delete;
+    InternetHandle& operator=(const InternetHandle&) = delete;
+    ~InternetHandle() { if (value) WinHttpCloseHandle(value); }
+};
+
+std::wstring environment_value(const wchar_t* name) {
+    const DWORD length = GetEnvironmentVariableW(name, nullptr, 0);
+    if (length == 0) return {};
+    std::wstring value(length, L'\0');
+    const DWORD written = GetEnvironmentVariableW(name, value.data(), length);
+    value.resize(written < length ? written : 0);
+    return value;
+}
+} // namespace
+
+struct ClaudeClient::Impl {
+    std::wstring api_key = environment_value(L"ANTHROPIC_API_KEY");
+    InternetHandle session, connection;
+
+    Impl() {
+        if (api_key.empty()) return;
+        session.value = WinHttpOpen(L"CodexLanguageFix", WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
+            WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
+        if (!session.value) return;
+        DWORD protocols = WINHTTP_PROTOCOL_FLAG_HTTP2;
+        WinHttpSetOption(session.value, WINHTTP_OPTION_ENABLE_HTTP_PROTOCOL, &protocols, sizeof(protocols));
+        connection.value = WinHttpConnect(session.value, L"api.anthropic.com", INTERNET_DEFAULT_HTTPS_PORT, 0);
+    }
+
+    bool available() const { return !api_key.empty() && connection.value; }
+
+    // One request on the shared connection. Cancellation closes the request
+    // handle, which aborts the blocking WinHTTP call.
+    std::string send(const wchar_t* verb, const wchar_t* path, const std::string& body, std::stop_token stop) {
+        if (!available()) throw_app("LunaRequestFailed");
+        std::atomic<HINTERNET> request{WinHttpOpenRequest(connection.value, verb, path, nullptr,
+            WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES, WINHTTP_FLAG_SECURE)};
+        const HINTERNET handle = request.load();
+        if (!handle) throw_app("LunaRequestFailed");
+        auto release = [&request] { if (const auto open = request.exchange(nullptr)) WinHttpCloseHandle(open); };
+        struct Release { std::function<void()> run; ~Release() { run(); } } guard{release};
+        std::stop_callback cancel(stop, release);
+        WinHttpSetTimeouts(handle, 5'000, 5'000, 10'000, 60'000);
+        const std::wstring headers = L"content-type: application/json\r\nanthropic-version: 2026-10-21\r\nx-api-key: "
+            + api_key + L"\r\n";
+        const auto size = static_cast<DWORD>(body.size());
+        bool ok = WinHttpSendRequest(handle, headers.c_str(), static_cast<DWORD>(-1L),
+                      const_cast<char*>(body.data()), size, size, 0)
+            && WinHttpReceiveResponse(handle, nullptr);
+        DWORD status = 0, status_size = sizeof(status);
+        ok = ok && WinHttpQueryHeaders(handle, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
+            WINHTTP_HEADER_NAME_BY_INDEX, &status, &status_size, WINHTTP_NO_HEADER_INDEX);
+        std::string response;
+        while (ok) {
+            DWORD available_bytes = 0;
+            if (!WinHttpQueryDataAvailable(handle, &available_bytes)) { ok = false; break; }
+            if (available_bytes == 0) break;
+            if (response.size() + available_bytes > 4u * 1024 * 1024) { ok = false; break; }
+            const auto offset = response.size();
+            response.resize(offset + available_bytes);
+            DWORD read = 0;
+            if (!WinHttpReadData(handle, response.data() + offset, available_bytes, &read)) { ok = false; break; }
+            response.resize(offset + read);
+        }
+        check_cancel(stop);
+        if (!ok) throw_app("LunaRequestFailed");
+        if (status != 200) throw_app("LunaRequestFailed");
+        return response;
+    }
+
+    Correction correct(const std::wstring& text, std::stop_token stop) {
+        if (text.empty()) return Correction{text, 0, 0.0, {}};
+        if (text.size() > 20'000) throw_app("PromptTooLongGeneric", {wnumber(text.size()), L"20 000"});
+        if (!valid_utf16(text)) throw_app("LunaInvalidResponse");
+        if (!available()) throw_app("LunaRequestFailed");
+        const auto started = Clock::now();
+        const auto deadline = Deadline::after(std::chrono::seconds(60));
+        const auto protected_text = ProtectedText::create(text);
+        const auto input_json = json{{"source_text", utf8(protected_text.text)}}.dump(-1, ' ', false);
+        // Fastest configuration: no thinking, lowest effort, one non-streamed reply.
+        const json request = {
+            {"model", kClaudeModel},
+            {"max_tokens", (std::min<std::size_t>)(32'000, protected_text.text.size() + 1'024)},
+            {"system", std::string(kBaselinePrompt)},
+            {"thinking", {{"type", "disabled"}}},
+            {"output_config", {
+                {"effort", "low"},
+                {"format", {{"type", "json_schema"}, {"schema", correction_output_schema()}}}
+            }},
+            {"messages", json::array({{{"role", "user"}, {"content", input_json}}})}
+        };
+        const auto body = request.dump(-1, ' ', false);
+        try {
+            const auto layout = finish_correction(text, [&] {
+                return restore_response(text, protected_text, message_text(send(L"POST", L"/v1/messages", body, stop)));
+            }, stop, deadline);
+            const auto elapsed = std::chrono::duration<double, std::milli>(Clock::now() - started).count();
+            return Correction{layout, layout == text ? 0 : 1, elapsed, std::string(kClaudeModel) + "/low/no-thinking"};
+        } catch (const DeadlineExceeded&) {
+            throw_app("LunaTimeout");
+        }
+    }
+
+    // The structured reply is the text block of a normally finished message.
+    static std::string message_text(const std::string& raw) {
+        json message;
+        try { message = json::parse(raw); }
+        catch (...) { throw_app("LunaInvalidResponse"); }
+        if (!message.is_object() || message.value("stop_reason", std::string{}) != "end_turn")
+            throw_app("LunaInvalidResponse");
+        const auto content = message.find("content");
+        if (content == message.end() || !content->is_array()) throw_app("LunaInvalidResponse");
+        for (const auto& block : *content) {
+            if (block.is_object() && block.value("type", std::string{}) == "text") {
+                const auto text = block.find("text");
+                if (text != block.end() && text->is_string()) return text->get<std::string>();
+            }
+        }
+        throw_app("LunaInvalidResponse");
+    }
+};
+
+ClaudeClient::ClaudeClient() : impl_(std::make_unique<Impl>()) {}
+ClaudeClient::~ClaudeClient() = default;
+bool ClaudeClient::available() const { return impl_->available(); }
+void ClaudeClient::warm_up(std::stop_token) {}
+Correction ClaudeClient::correct(const std::wstring& text, std::stop_token stop) { return impl_->correct(text, stop); }
+Correction ClaudeClient::prepare(const std::wstring& text, std::stop_token stop) { return correct(text, stop); }
+void ClaudeClient::connect(std::stop_token) {}
+Correction ClaudeClient::test_connection(std::stop_token) {
+    if (!available()) throw_app("LunaRequestFailed");
+    return Correction{{}, 0, 0.0, kClaudeModel};
+}
+
+void FallbackBackend::warm_up(std::stop_token stop) { primary_.warm_up(stop); }
+
+Correction FallbackBackend::correct(const std::wstring& text, std::stop_token stop) {
+    try {
+        return primary_.correct(text, stop);
+    } catch (const AppError& primary_error) {
+        if (stop.stop_requested()) throw;
+        try { return backup_.correct(text, stop); }
+        catch (const AppError&) { throw primary_error; }
+    }
+}
+
+// Preparation is speculative, so it never spends backup requests.
+Correction FallbackBackend::prepare(const std::wstring& text, std::stop_token stop) { return primary_.prepare(text, stop); }
+void FallbackBackend::connect(std::stop_token stop) { primary_.connect(stop); }
+Correction FallbackBackend::test_connection(std::stop_token stop) { return primary_.test_connection(stop); }
 
 } // namespace clf

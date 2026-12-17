@@ -108,6 +108,8 @@ class Desktop {
   Settings settings;
   std::unique_ptr<ComposerClient> composer;
   std::unique_ptr<CodexClient> backend;
+  std::unique_ptr<ClaudeClient> claude;
+  std::unique_ptr<FallbackBackend> fallback;
   std::unique_ptr<Controller> controller;
   ViewState state;
   NOTIFYICONDATAW tray{sizeof(tray)};
@@ -1420,8 +1422,10 @@ public:
                  TRUE);
     composer = std::make_unique<ComposerClient>();
     backend = std::make_unique<CodexClient>();
+    claude = std::make_unique<ClaudeClient>();
+    fallback = std::make_unique<FallbackBackend>(*backend, *claude);
     controller =
-        std::make_unique<Controller>(*composer, *backend, settings, [this] {
+        std::make_unique<Controller>(*composer, *fallback, settings, [this] {
           if (!shuttingDown)
             PostMessageW(main, changed_message, 0, 0);
         });
