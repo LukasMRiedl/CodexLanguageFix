@@ -5,9 +5,9 @@ Das Produkt besteht aus einer Win32-EXE. Ihr Modus `--composer-worker <PID>` fü
 UI Automation isoliert auf einem MTA-Thread aus. Der offizielle Codex App Server
 bleibt ein eigener Kindprozess und verwendet die vorhandene Codex-Anmeldung.
 Ab 2.2.0 kann die Korrektur in Textfeldern beliebiger Apps arbeiten, auch in
-Browsern. Grundlage ist die Codex-Erkennung: beschreibbare Text- und
-Dokumentfelder mit Tastaturfokus. Passwort-, Such-, Code-, Token-, Pfad- und
-andere technische Felder bleiben ausgeschlossen. Apps sind Opt-in: Ab Werk sind
+Browsern. Erkannt werden beschreibbare Text- und Dokumentfelder mit
+Tastaturfokus. Passwort-, Such-, Code-, Token-, Pfad- und andere technische
+Felder bleiben ausgeschlossen. Apps sind Opt-in: Ab Werk sind
 nur Codex und LearnHarness aktiv. Weitere Apps schaltest du unter „Aktiv in“ im
 Tray-Menü ein; die Auswahl steht als `enabledApps` in `settings.json`. Mit
 „Codex-Korrekturen vorbereiten“ sendet die App den Entwurf in allen aktiven Apps
@@ -17,8 +17,9 @@ Tastenkürzel.
 Ein kleiner Stift am Textzeiger zeigt, dass die Korrektur für das fokussierte
 Feld bereit ist. Ausgelöst wird sie über das eingestellte Tastenkürzel. Solange
 sie läuft, dreht sich an der Stelle des Stifts ein Ladesymbol.
-LearnHarness wird wie jede andere App behandelt. Ein lokaler Fork, der über
-`electron.exe` läuft, erscheint im Menü als eigene App.
+Codex und LearnHarness werden wie jede andere App behandelt. Ein lokaler
+LearnHarness-Fork, der über `electron.exe` läuft, erscheint im Menü als eigene
+App.
 
 ## Claude Haiku als Backup
 

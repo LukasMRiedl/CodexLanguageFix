@@ -98,8 +98,8 @@ Rect rect(RECT r) {
           double(r.bottom - r.top), r.right <= r.left || r.bottom <= r.top};
 }
 // other: correction unavailable (unknown, own, or switched-off app).
-// general: any other app; it uses the Codex editing path with generic fields.
-enum class Host { other, general, codex };
+// general: any other app. Codex too uses the general field detection.
+enum class Host { other, general };
 
 std::wstring lowercase(std::wstring s) {
   std::transform(s.begin(), s.end(), s.begin(),
@@ -123,12 +123,6 @@ std::wstring image_path(DWORD pid) {
 Host host_kind(const std::wstring &s) {
   if (s.empty())
     return Host::other;
-  auto k = s.find_last_of(L"\\/");
-  const auto name = std::wstring_view(s).substr(k + 1);
-  if (name == L"chatgpt.exe" &&
-      (s.find(L"\\windowsapps\\openai.codex_") != s.npos ||
-       s.find(L"\\openai\\codex\\") != s.npos))
-    return Host::codex;
   static const auto own_path = [] {
     std::wstring path(32768, L'\0');
     path.resize(GetModuleFileNameW(nullptr, path.data(), DWORD(path.size())));
@@ -137,8 +131,17 @@ Host host_kind(const std::wstring &s) {
   return s == own_path ? Host::other : Host::general;
 }
 
-std::string app_key(Host host, const std::wstring &path) {
-  if (host == Host::codex)
+// Codex runs as chatgpt.exe like the ChatGPT app, so its install path tells
+// the two apps apart.
+bool codex_path(const std::wstring &s) {
+  const auto name = std::wstring_view(s).substr(s.find_last_of(L"\\/") + 1);
+  return name == L"chatgpt.exe" &&
+         (s.find(L"\\windowsapps\\openai.codex_") != s.npos ||
+          s.find(L"\\openai\\codex\\") != s.npos);
+}
+
+std::string app_key(const std::wstring &path) {
+  if (codex_path(path))
     return "codex";
   return utf8(path.substr(path.find_last_of(L"\\/") + 1));
 }
@@ -166,8 +169,8 @@ bool app_enabled(const std::string &key) {
 Host editor_host(DWORD pid) {
   const auto path = lowercase(image_path(pid));
   const auto host = host_kind(path);
-  return host != Host::other && app_enabled(app_key(host, path)) ? host
-                                                                 : Host::other;
+  return host != Host::other && app_enabled(app_key(path)) ? host
+                                                           : Host::other;
 }
 json jr(Rect r) { return {r.x, r.y, r.width, r.height, r.empty}; }
 Rect rj(const json &j) { return {j.at(0), j.at(1), j.at(2), j.at(3), j.at(4)}; }
@@ -330,7 +333,6 @@ enum class CaptureReason {
   focused_non_composer,
   no_keyboard_focused_composer,
   no_matching_editor,
-  ambiguous_editors,
   keyboard_focus_mismatch,
   invalid_editor_bounds,
   ambiguous_placeholder,
@@ -356,8 +358,6 @@ const char *capture_reason(CaptureReason reason) {
     return "no_keyboard_focused_composer";
   case CaptureReason::no_matching_editor:
     return "no_matching_editor";
-  case CaptureReason::ambiguous_editors:
-    return "ambiguous_editors";
   case CaptureReason::keyboard_focus_mismatch:
     return "keyboard_focus_mismatch";
   case CaptureReason::invalid_editor_bounds:
@@ -514,18 +514,14 @@ class Accessor {
                e->GetCurrentPatternAs(UIA_TextPatternId, IID_PPV_ARGS(&p))) &&
            p;
   }
-  // A prose field: never technical; in Codex also one of the known editors.
-  // With any_field set, every field that is not technical counts.
-  bool natural(IUIAutomationElement *e, const std::wstring &caption = L"",
-               bool any_field = false) {
+  // A prose field: every field that is not technical.
+  bool natural(IUIAutomationElement *e) {
     auto id = normalized(property(e, UIA_AutomationIdPropertyId));
     auto name = normalized(property(e, UIA_NamePropertyId));
-    auto label = normalized(caption);
-    if (label.empty()) {
-      ComPtr<IUIAutomationElement> l;
-      if (SUCCEEDED(e->get_CurrentLabeledBy(&l)) && l)
-        label = normalized(property(l.Get(), UIA_NamePropertyId));
-    }
+    std::wstring label;
+    ComPtr<IUIAutomationElement> l;
+    if (SUCCEEDED(e->get_CurrentLabeledBy(&l)) && l)
+      label = normalized(property(l.Get(), UIA_NamePropertyId));
     static const std::vector<std::wstring> excluded = {L"Search",
                                                        L"Search…",
                                                        L"Name",
@@ -625,27 +621,13 @@ class Accessor {
         token.clear();
       }
     }
-    if (any_field)
-      return true;
-    if (id == L"artifact-feedback-details" ||
-        id == L"chatgpt-custom-instructions" ||
-        id == L"chatgpt-personalization-more-about-you")
-      return true;
-    for (auto x : {L"How else could we improve? (optional)",
-                   L"Custom instructions", L"More about you",
-                   L"Was könnten wir sonst noch verbessern? (optional)",
-                   L"Benutzerdefinierte Anweisungen", L"Mehr über dich",
-                   L"Edit message", L"Nachricht bearbeiten"})
-      if (normalized(x) == name || normalized(x) == label)
-        return true;
-    return false;
+    return true;
   }
   bool eligible(IUIAutomationElement *e) {
     int pid{}, control_type{};
     BOOL enabled{}, off{}, pass{};
     check(e->get_CurrentProcessId(&pid));
-    const auto host = editor_host(pid);
-    if (host == Host::other)
+    if (editor_host(pid) == Host::other)
       return false;
     check(e->get_CurrentControlType(&control_type));
     check(e->get_CurrentIsEnabled(&enabled));
@@ -676,62 +658,9 @@ class Accessor {
       if (readonly)
         return false;
     }
-    if (host == Host::general)
-      return (shape(e) || control_type == UIA_EditControlTypeId ||
-              control_type == UIA_DocumentControlTypeId) &&
-             natural(e, L"", true);
-    if (shape(e))
-      return true;
-    if (control_type != UIA_EditControlTypeId)
-      return false;
-    if (natural(e))
-      return true;
-    RECT eb{};
-    check(e->get_CurrentBoundingRectangle(&eb));
-    ComPtr<IUIAutomationElement> parent;
-    check(w->GetParentElement(e, &parent));
-    for (int depth = 0; parent && depth < 3; ++depth) {
-      int pt{};
-      check(parent->get_CurrentControlType(&pt));
-      if (pt == UIA_DocumentControlTypeId || pt == UIA_WindowControlTypeId)
-        break;
-      VARIANT vv;
-      VariantInit(&vv);
-      vv.vt = VT_I4;
-      vv.lVal = UIA_EditControlTypeId;
-      ComPtr<IUIAutomationCondition> ec;
-      check(u->CreatePropertyCondition(UIA_ControlTypePropertyId, vv, &ec));
-      ComPtr<IUIAutomationElementArray> edits;
-      check(parent->FindAll(TreeScope_Descendants, ec.Get(), &edits));
-      int count{};
-      check(edits->get_Length(&count));
-      if (count > 1)
-        break;
-      vv.lVal = UIA_TextControlTypeId;
-      ComPtr<IUIAutomationCondition> tc;
-      check(u->CreatePropertyCondition(UIA_ControlTypePropertyId, vv, &tc));
-      ComPtr<IUIAutomationElementArray> captions;
-      check(parent->FindAll(TreeScope_Descendants, tc.Get(), &captions));
-      check(captions->get_Length(&count));
-      double scale = GetDpiForWindow(GetForegroundWindow()) / 96.;
-      for (int i = 0; i < count; ++i) {
-        ComPtr<IUIAutomationElement> caption;
-        check(captions->GetElement(i, &caption));
-        BOOL hidden{};
-        check(caption->get_CurrentIsOffscreen(&hidden));
-        RECT cb{};
-        check(caption->get_CurrentBoundingRectangle(&cb));
-        if (!hidden && cb.bottom <= eb.top &&
-            eb.top - cb.bottom <= 24 * scale && cb.right > eb.left &&
-            cb.left < eb.right &&
-            natural(e, property(caption.Get(), UIA_NamePropertyId)))
-          return true;
-      }
-      ComPtr<IUIAutomationElement> nextParent;
-      check(w->GetParentElement(parent.Get(), &nextParent));
-      parent = nextParent;
-    }
-    return false;
+    return (shape(e) || control_type == UIA_EditControlTypeId ||
+            control_type == UIA_DocumentControlTypeId) &&
+           natural(e);
   }
   ComPtr<IUIAutomationTextPattern> pattern(IUIAutomationElement *e) {
     ComPtr<IUIAutomationTextPattern> p;
@@ -820,58 +749,33 @@ class Accessor {
     return count > 0 &&
            std::wstring_view(name, count) == L"CodexLanguageFix.Overlay";
   }
+  // Only the focused field itself, under its original HWND and identity.
   ComPtr<IUIAutomationElement> resolve(const Snapshot &s, bool exact) {
-    HWND foreground = GetForegroundWindow();
     auto host = reinterpret_cast<HWND>(s.host_window);
-    if (!host || (foreground != host && !own_overlay(foreground)) ||
+    if (!host || GetForegroundWindow() != host ||
         editor_host(s.process_id) == Host::other)
       return {};
     DWORD hostPid{};
     GetWindowThreadProcessId(host, &hostPid);
-    const auto kind = editor_host(hostPid);
-    if (kind == Host::other || kind != editor_host(s.process_id))
+    if (editor_host(hostPid) == Host::other)
       return {};
-    ComPtr<IUIAutomationElement> root;
-    check(u->ElementFromHandle(host, &root));
-    ComPtr<IUIAutomationElement> match;
-    auto consider = [&](IUIAutomationElement *e) {
+    ComPtr<IUIAutomationElement> f;
+    check(u->GetFocusedElement(&f));
+    for (int n = 0; f && n < 12; ++n) {
       int pid{};
-      check(e->get_CurrentProcessId(&pid));
+      check(f->get_CurrentProcessId(&pid));
       if (pid != int(s.process_id))
-        return;
-      if (rid(e) != s.runtime_id || !eligible(e) ||
-          (exact && read(e) != s.text))
-        return;
-      if (match)
-        throw std::runtime_error("ambiguous_identity");
-      match = e;
-    };
-    if (foreground == host) {
-      ComPtr<IUIAutomationElement> f;
-      check(u->GetFocusedElement(&f));
-      for (int n = 0; f && n < 12; ++n) {
-        int pid{};
-        check(f->get_CurrentProcessId(&pid));
-        if (pid != int(s.process_id))
-          break;
-        if (rid(f.Get()) == s.runtime_id) {
-          consider(f.Get());
-          return match;
-        }
-        if (editable(f.Get()))
+        break;
+      if (rid(f.Get()) == s.runtime_id) {
+        if (!eligible(f.Get()) || (exact && read(f.Get()) != s.text))
           return {};
-        f = parent(f.Get());
+        return f;
       }
+      if (editable(f.Get()))
+        return {};
+      f = parent(f.Get());
     }
-    if (kind != Host::codex)
-      return {};
-    // A noneditable Codex toolbar control or the trusted overlay may have
-    // displaced focus. A different editable field was rejected above; resolve
-    // only the original HWND and exact identity, never a historical COM object.
-    consider(root.Get());
-    for (auto &e : controls(root.Get()))
-      consider(e.Get());
-    return match;
+    return {};
   }
   ComPtr<IUIAutomationTextRange> clone(IUIAutomationTextRange *r) {
     ComPtr<IUIAutomationTextRange> x;
@@ -1711,7 +1615,6 @@ public:
       events(root.Get());
       ComPtr<IUIAutomationElement> e, f;
       check(u->GetFocusedElement(&f));
-      auto originalFocus = f;
       bool foreignFocusedHost = false;
       for (int n = 0; f && n < 16; ++n) {
         int p{};
@@ -1732,32 +1635,6 @@ public:
         }
         f = parent(f.Get());
       }
-      if (!e && !require && host == Host::codex) {
-        auto searchRoot = root;
-        if (originalFocus) {
-          int focusedPid{};
-          check(originalFocus->get_CurrentProcessId(&focusedPid));
-          if (editor_host(focusedPid) == host) {
-            auto focusedDocument = document(originalFocus.Get());
-            if (focusedDocument)
-              searchRoot = focusedDocument;
-          }
-        }
-        for (auto &x : controls(searchRoot.Get())) {
-          BOOL focusable{}, hasFocus{};
-          check(x->get_CurrentIsKeyboardFocusable(&focusable));
-          check(x->get_CurrentHasKeyboardFocus(&hasFocus));
-          auto b = bounds(x.Get());
-          if (focusable && eligible(x.Get()) && (shape(x.Get()) || hasFocus) &&
-              !b.empty && b.width >= 40 && b.height >= 20) {
-            if (e) {
-              captureReason = CaptureReason::ambiguous_editors;
-              return {};
-            }
-            e = x;
-          }
-        }
-      }
       if (!e) {
         captureReason = foreignFocusedHost ? CaptureReason::focused_other_host
                         : require ? CaptureReason::no_keyboard_focused_composer
@@ -1769,8 +1646,7 @@ public:
       check(e->get_CurrentProcessId(&ep));
       s.process_id = ep;
       s.host_window = reinterpret_cast<uint64_t>(hwnd);
-      if (host == Host::general)
-        s.host = "App";
+      s.host = "App";
       s.runtime_id = rid(e.Get());
       s.text = read(e.Get());
       if (s.text.size() > max_draft_length)
@@ -2047,8 +1923,8 @@ std::optional<AppIdentity> app_identity(uint32_t pid) {
   const auto host = host_kind(lower);
   if (host == Host::other)
     return {};
-  AppIdentity app{app_key(host, lower), {}};
-  if (host == Host::codex)
+  AppIdentity app{app_key(lower), {}};
+  if (codex_path(lower))
     app.name = L"Codex";
   else {
     // Prefer the product's own description, e.g. "Google Chrome".
