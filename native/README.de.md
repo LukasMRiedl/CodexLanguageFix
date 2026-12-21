@@ -15,7 +15,8 @@ nach einer Tipppause vorab an Codex; eingesetzt wird das Ergebnis erst nach dem
 Tastenkürzel.
 
 Ein kleiner Stift am Textzeiger zeigt, dass die Korrektur für das fokussierte
-Feld bereit ist. Ausgelöst wird sie über das eingestellte Tastenkürzel.
+Feld bereit ist. Ausgelöst wird sie über das eingestellte Tastenkürzel. Solange
+sie läuft, dreht sich an der Stelle des Stifts ein Ladesymbol.
 LearnHarness wird wie jede andere App behandelt. Ein lokaler Fork, der über
 `electron.exe` läuft, erscheint im Menü als eigene App.
 

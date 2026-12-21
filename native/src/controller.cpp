@@ -268,12 +268,12 @@ struct Controller::Impl {
     const bool can_undo = undo_state &&
                           same_editor(undo_state->snapshot, *snapshot) &&
                           snapshot->text == undo_state->corrected;
+    // A running correction shows no text: the desktop puts a spinner in
+    // place of the caret pen.
     std::wstring label;
     if (Clock::now() < transient_until)
       label = transient;
-    else if (busy)
-      label = translate("Checking");
-    else if (can_undo)
+    else if (can_undo && !busy)
       label = count_message(undo_state->changes, undo_state->provider);
     {
       std::lock_guard lock(view_mutex);

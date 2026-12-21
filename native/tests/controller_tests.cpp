@@ -170,6 +170,8 @@ void test_availability() {
   controller.correct(true);
   until([&] { return b.calls == 1; });
   require(!controller.view().available, "busy_unavailable");
+  require(controller.view().busy && controller.view().message.empty(),
+          "busy_shows_spinner_instead_of_text");
   b.release();
   until([&] { return controller.view().can_undo && controller.view().available; });
   c.text(L"  \n ");

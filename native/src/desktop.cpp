@@ -25,7 +25,10 @@ namespace clf {
 namespace {
 constexpr UINT changed_message = WM_APP + 1, tray_message = WM_APP + 2,
                event_message = WM_APP + 3, caret_message = WM_APP + 4;
-constexpr UINT_PTR poll_timer = 1, event_timer = 2;
+constexpr UINT_PTR poll_timer = 1, event_timer = 2, spinner_timer = 3;
+// One spinner turn per second.
+constexpr int spinner_frames = 20;
+constexpr UINT spinner_interval = 50;
 constexpr int undo_id = 101, enabled_id = 110,
               autostart_id = 111, prepare_id = 112, connect_id = 113,
               test_id = 114, settings_id = 115, exit_id = 116, auto_id = 120,
@@ -98,6 +101,11 @@ class Desktop {
   int penSize{};
   bool penDark{};
   bool caretPending{};
+  // Spinner shown in the pen's place while a correction runs.
+  HBITMAP spinnerBitmap{};
+  uint32_t *spinnerPixels{};
+  int spinnerSize{}, spinnerFrame{};
+  bool spinning{};
   // Line height learned for the editor the pen follows, at that DPI scale.
   std::vector<int> penRuntime;
   uint64_t penHost{};
@@ -684,63 +692,79 @@ class Desktop {
         DeleteObject(object);
     InvalidateRect(status, nullptr, TRUE);
   }
-  // Draws the anti-aliased pen (tip bottom-left) into a premultiplied bitmap.
-  bool pen_bitmap(int size) {
-    if (penBitmap && penSize == size && penDark == dark)
-      return true;
+  struct Color {
+    double r, g, b;
+  };
+  // Neutral grey with a contrasting rim, so pen and spinner read over any text.
+  Color indicator_body() const {
+    return dark ? Color{184, 185, 190} : Color{107, 108, 114};
+  }
+  Color indicator_rim() const {
+    return dark ? Color{24, 24, 26} : Color{255, 255, 255};
+  }
+  static HBITMAP square_bitmap(int size, uint32_t *&pixels) {
     BITMAPINFO format{};
     format.bmiHeader = {sizeof(BITMAPINFOHEADER), size, -size, 1, 32, BI_RGB};
     void *bits{};
     HBITMAP bitmap =
         CreateDIBSection(nullptr, &format, DIB_RGB_COLORS, &bits, nullptr, 0);
-    if (!bitmap)
-      return false;
-    struct Color {
-      double r, g, b;
-    };
-    // Neutral grey body with a contrasting rim so the pen reads over any text.
-    const Color body = dark ? Color{184, 185, 190} : Color{107, 108, 114};
-    const Color rim = dark ? Color{24, 24, 26} : Color{255, 255, 255};
-    const Color lead = dark ? Color{238, 238, 240} : Color{48, 49, 54};
-    const double s = size, margin = s * .1, root = std::sqrt(2.);
-    const double length = (s - 2 * margin) * root, half = s * .15,
-                 tip = length * .3, edge = std::max(1., s / 14.),
-                 band = length * .74;
-    auto pixels = static_cast<uint32_t *>(bits);
+    pixels = static_cast<uint32_t *>(bits);
+    return bitmap;
+  }
+  // Fills a premultiplied square bitmap, 4x4 supersampled. The shape gives the
+  // color at a point, or null where the bitmap stays transparent.
+  template <typename Shape>
+  static void paint(uint32_t *pixels, int size, Shape shape) {
     constexpr int grid = 4;
+    constexpr double samples = grid * grid;
     for (int y = 0; y < size; ++y)
       for (int x = 0; x < size; ++x) {
         double a = 0, r = 0, g = 0, b = 0;
         for (int sy = 0; sy < grid; ++sy)
-          for (int sx = 0; sx < grid; ++sx) {
-            double dx = x + (sx + .5) / grid - margin,
-                   dy = y + (sy + .5) / grid - (s - margin);
-            double u = (dx - dy) / root, v = std::abs(dx + dy) / root;
-            auto width = [&](double at) {
-              return half * std::clamp(at / tip, 0., 1.);
-            };
-            const Color *c = nullptr;
-            if (u >= 0 && u <= length && v <= width(u))
-              c = u < tip * .42                    ? &lead
-                  : u >= band && u <= band + edge ? &rim
-                                                   : &body;
-            else if (u >= -edge * 1.4 && u <= length + edge &&
-                     v <= width(u + edge * 1.4) + edge)
-              c = &rim;
-            if (c) {
+          for (int sx = 0; sx < grid; ++sx)
+            if (const Color *c =
+                    shape(x + (sx + .5) / grid, y + (sy + .5) / grid)) {
               a += 1;
               r += c->r;
               g += c->g;
               b += c->b;
             }
-          }
-        constexpr double samples = grid * grid;
         pixels[y * size + x] =
             uint32_t(std::lround(a / samples * 255)) << 24 |
             uint32_t(std::lround(r / samples)) << 16 |
             uint32_t(std::lround(g / samples)) << 8 |
             uint32_t(std::lround(b / samples));
       }
+  }
+  // Draws the anti-aliased pen (tip bottom-left) into a premultiplied bitmap.
+  bool pen_bitmap(int size) {
+    if (penBitmap && penSize == size && penDark == dark)
+      return true;
+    uint32_t *pixels{};
+    HBITMAP bitmap = square_bitmap(size, pixels);
+    if (!bitmap)
+      return false;
+    const Color body = indicator_body(), rim = indicator_rim();
+    const Color lead = dark ? Color{238, 238, 240} : Color{48, 49, 54};
+    const double s = size, margin = s * .1, root = std::sqrt(2.);
+    const double length = (s - 2 * margin) * root, half = s * .15,
+                 tip = length * .3, edge = std::max(1., s / 14.),
+                 band = length * .74;
+    auto width = [&](double at) {
+      return half * std::clamp(at / tip, 0., 1.);
+    };
+    paint(pixels, size, [&](double x, double y) -> const Color * {
+      double dx = x - margin, dy = y - (s - margin);
+      double u = (dx - dy) / root, v = std::abs(dx + dy) / root;
+      if (u >= 0 && u <= length && v <= width(u))
+        return u < tip * .42                    ? &lead
+               : u >= band && u <= band + edge ? &rim
+                                                : &body;
+      if (u >= -edge * 1.4 && u <= length + edge &&
+          v <= width(u + edge * 1.4) + edge)
+        return &rim;
+      return nullptr;
+    });
     if (penBitmap)
       DeleteObject(penBitmap);
     penBitmap = bitmap;
@@ -748,11 +772,52 @@ class Desktop {
     penDark = dark;
     return true;
   }
+  // Draws the current spinner frame: an arc with round ends, turning
+  // clockwise, in the pen's colors.
+  bool spinner_bitmap(int size) {
+    if (!spinnerBitmap || spinnerSize != size) {
+      uint32_t *pixels{};
+      HBITMAP bitmap = square_bitmap(size, pixels);
+      if (!bitmap)
+        return false;
+      if (spinnerBitmap)
+        DeleteObject(spinnerBitmap);
+      spinnerBitmap = bitmap;
+      spinnerPixels = pixels;
+      spinnerSize = size;
+    }
+    const Color body = indicator_body(), rim = indicator_rim();
+    constexpr double pi = 3.14159265358979323846, sweep = pi * 4 / 3;
+    const double s = size, center = s / 2, edge = s / 14, half = s * .08,
+                 radius = center - half - edge - s * .05,
+                 start = 2 * pi * spinnerFrame / spinner_frames;
+    const double ends[2][2]{
+        {center + radius * std::cos(start), center + radius * std::sin(start)},
+        {center + radius * std::cos(start + sweep),
+         center + radius * std::sin(start + sweep)}};
+    // The bitmap was last read by UpdateLayeredWindow.
+    GdiFlush();
+    paint(spinnerPixels, size, [&](double x, double y) -> const Color * {
+      double dx = x - center, dy = y - center;
+      double along = std::fmod(std::atan2(dy, dx) - start + 4 * pi, 2 * pi);
+      double distance =
+          along <= sweep
+              ? std::abs(std::hypot(dx, dy) - radius)
+              : std::min(std::hypot(x - ends[0][0], y - ends[0][1]),
+                         std::hypot(x - ends[1][0], y - ends[1][1]));
+      return distance <= half          ? &body
+             : distance <= half + edge ? &rim
+                                       : nullptr;
+    });
+    return true;
+  }
+  // The pen shows while the shortcut can correct the focused editor, the
+  // spinner while a correction runs.
   bool pen_ready() const {
-    if (!hotkeyRegistered || !settings.enabled || settingsWindow ||
-        !state.snapshot || !state.available)
+    if (!settings.enabled || settingsWindow || !state.snapshot ||
+        !(state.busy || (hotkeyRegistered && state.available)))
       return false;
-    // The shortcut reaches the field only while its window is in front.
+    // Only beside a field whose window is in front.
     HWND host = reinterpret_cast<HWND>(state.snapshot->host_window);
     return host && GetAncestor(GetForegroundWindow(), GA_ROOT) ==
                        GetAncestor(host, GA_ROOT);
@@ -787,8 +852,36 @@ class Desktop {
       return std::nullopt;
     return Rect{double(left), double(top), double(width), double(height)};
   }
+  // Puts the bitmap into the layered pen window; a null target keeps its place.
+  void present(HBITMAP bitmap, int size, POINT *target) {
+    HDC screen = GetDC(nullptr), memory = CreateCompatibleDC(screen);
+    auto previous = SelectObject(memory, bitmap);
+    POINT origin{};
+    SIZE extent{size, size};
+    BLENDFUNCTION blend{AC_SRC_OVER, 0, 255, AC_SRC_ALPHA};
+    UpdateLayeredWindow(pen, screen, target, &extent, memory, &origin, 0,
+                        &blend, ULW_ALPHA);
+    if (previous && previous != HGDI_ERROR)
+      SelectObject(memory, previous);
+    DeleteDC(memory);
+    ReleaseDC(nullptr, screen);
+  }
+  void spin(bool on) {
+    if (on == spinning)
+      return;
+    spinning = on;
+    if (on)
+      SetTimer(main, spinner_timer, spinner_interval, nullptr);
+    else
+      KillTimer(main, spinner_timer);
+  }
+  void hide_pen() {
+    spin(false);
+    if (IsWindowVisible(pen))
+      ShowWindow(pen, SW_HIDE);
+  }
   // Shows the pen beside the blinking caret while the shortcut can correct
-  // the focused editor.
+  // the focused editor, and the spinner in its place while a correction runs.
   void follow_caret() {
     caretPending = false;
     std::optional<Rect> box;
@@ -804,22 +897,15 @@ class Desktop {
       }
       box = pen_bounds(s, caret(), scale, penLine);
     }
-    if (!box || !pen_bitmap(int(box->width))) {
-      if (IsWindowVisible(pen))
-        ShowWindow(pen, SW_HIDE);
+    const bool busy = box && state.busy;
+    const int size = box ? int(box->width) : 0;
+    if (!box || !(busy ? spinner_bitmap(size) : pen_bitmap(size))) {
+      hide_pen();
       return;
     }
-    HDC screen = GetDC(nullptr), memory = CreateCompatibleDC(screen);
-    auto previous = SelectObject(memory, penBitmap);
-    POINT target{LONG(box->x), LONG(box->y)}, origin{};
-    SIZE extent{penSize, penSize};
-    BLENDFUNCTION blend{AC_SRC_OVER, 0, 255, AC_SRC_ALPHA};
-    UpdateLayeredWindow(pen, screen, &target, &extent, memory, &origin, 0,
-                        &blend, ULW_ALPHA);
-    if (previous && previous != HGDI_ERROR)
-      SelectObject(memory, previous);
-    DeleteDC(memory);
-    ReleaseDC(nullptr, screen);
+    POINT target{LONG(box->x), LONG(box->y)};
+    present(busy ? spinnerBitmap : penBitmap, size, &target);
+    spin(busy);
     if (!IsWindowVisible(pen))
       SetWindowPos(pen, HWND_TOPMOST, 0, 0, 0, 0,
                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
@@ -1057,7 +1143,7 @@ class Desktop {
     }
     controller->settings_open(true);
     set_hotkey(false);
-    ShowWindow(pen, SW_HIDE);
+    hide_pen();
     ShowWindow(status, SW_HIDE);
     draftModifiers = settings.shortcut_modifiers;
     draftKey = settings.shortcut_vk;
@@ -1284,6 +1370,10 @@ class Desktop {
           KillTimer(main, event_timer);
           controller->changed(focusPending, layoutPending);
           focusPending = layoutPending = false;
+        } else if (wp == spinner_timer) {
+          spinnerFrame = (spinnerFrame + 1) % spinner_frames;
+          if (spinner_bitmap(spinnerSize))
+            present(spinnerBitmap, spinnerSize, nullptr);
         }
         return 0;
       case WM_HOTKEY:
@@ -1325,6 +1415,7 @@ public:
     if (main) {
       KillTimer(main, poll_timer);
       KillTimer(main, event_timer);
+      KillTimer(main, spinner_timer);
       UnregisterHotKey(main, 1);
     }
     controller.reset();
@@ -1347,9 +1438,9 @@ public:
       DeleteObject(font);
     if (statusFont)
       DeleteObject(statusFont);
-    for (HGDIOBJ object : std::array<HGDIOBJ, 7>{
+    for (HGDIOBJ object : std::array<HGDIOBJ, 8>{
              surface, hoverSurface, pressedSurface, borderSurface, primaryPen,
-             accentPen, penBitmap})
+             accentPen, penBitmap, spinnerBitmap})
       if (object)
         DeleteObject(object);
   }
