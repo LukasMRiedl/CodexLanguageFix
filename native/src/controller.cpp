@@ -363,6 +363,14 @@ struct Controller::Impl {
       if (busy || !settings.enabled || in_settings)
         return;
       busy = true;
+      // Swap the pen for the spinner before reading the field.
+      {
+        std::lock_guard lock(view_mutex);
+        state.busy = true;
+        state.available = state.can_undo = false;
+        state.message.clear();
+      }
+      publish();
       auto generation = focus_generation.load();
       std::optional<Snapshot> snapshot;
       try {

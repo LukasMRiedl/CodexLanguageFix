@@ -29,7 +29,8 @@ public:
   std::condition_variable capture_released;
   std::optional<Snapshot> current;
   std::atomic<int> writes{}, captures{}, polls{};
-  bool partial{}, throw_capture{}, hold_capture{}, hold_capture_after_write{};
+  bool partial{}, throw_capture{}, hold_capture{}, hold_capture_after_write{},
+      hold_focused_capture{};
   Composer() {
     Snapshot s;
     s.token = 1;
@@ -45,7 +46,9 @@ public:
     std::unique_lock lock(gate);
     auto captured = current;
     ++captures;
-    capture_released.wait(lock, [&] { return !hold_capture; });
+    capture_released.wait(lock, [&] {
+      return !hold_capture && !(require_focus && hold_focused_capture);
+    });
     if (throw_capture) {
       throw_capture = false;
       throw std::runtime_error("worker_fault");
@@ -94,7 +97,7 @@ public:
   void release_capture() {
     {
       std::lock_guard lock(gate);
-      hold_capture = false;
+      hold_capture = hold_focused_capture = false;
     }
     capture_released.notify_all();
   }
@@ -275,6 +278,25 @@ void test_focus_hides_while_capture_is_blocked() {
   require(!hidden.snapshot && !hidden.shortcut_eligible && !hidden.can_undo,
           "focus_change_hides_before_blocked_worker_returns");
 }
+void test_busy_before_capture() {
+  Composer c;
+  Backend b;
+  Controller controller(c, b, Settings{}, [] {});
+  until([&] { return controller.view().available; });
+  b.release();
+  CaptureRelease release{c};
+  {
+    std::lock_guard lock(c.gate);
+    c.hold_focused_capture = true;
+  }
+  controller.correct(true);
+  until([&] { return controller.view().busy; });
+  const auto reading = controller.view();
+  require(b.calls == 0 && !reading.available && reading.message.empty(),
+          "spinner_replaces_pen_while_field_is_read");
+  c.release_capture();
+  until([&] { return controller.view().can_undo; });
+}
 void test_partial_not_retried() {
   Composer c;
   Backend b;
@@ -427,6 +449,7 @@ int main() {
     test_changed_text();
     test_focus_changed();
     test_focus_hides_while_capture_is_blocked();
+    test_busy_before_capture();
     test_partial_not_retried();
     test_stale_undo();
     test_worker_failure_recovers();

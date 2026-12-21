@@ -26,9 +26,8 @@ namespace {
 constexpr UINT changed_message = WM_APP + 1, tray_message = WM_APP + 2,
                event_message = WM_APP + 3, caret_message = WM_APP + 4;
 constexpr UINT_PTR poll_timer = 1, event_timer = 2, spinner_timer = 3;
-// One spinner turn per second.
-constexpr int spinner_frames = 20;
-constexpr UINT spinner_interval = 50;
+// Redraw interval of the spinner, which turns once per second.
+constexpr UINT spinner_interval = 40;
 constexpr int undo_id = 101, enabled_id = 110,
               autostart_id = 111, prepare_id = 112, connect_id = 113,
               test_id = 114, settings_id = 115, exit_id = 116, auto_id = 120,
@@ -104,7 +103,7 @@ class Desktop {
   // Spinner shown in the pen's place while a correction runs.
   HBITMAP spinnerBitmap{};
   uint32_t *spinnerPixels{};
-  int spinnerSize{}, spinnerFrame{};
+  int spinnerSize{};
   bool spinning{};
   // Line height learned for the editor the pen follows, at that DPI scale.
   std::vector<int> penRuntime;
@@ -772,8 +771,8 @@ class Desktop {
     penDark = dark;
     return true;
   }
-  // Draws the current spinner frame: an arc with round ends, turning
-  // clockwise, in the pen's colors.
+  // Draws the spinner at the current time: an arc with round ends, turning
+  // clockwise once per second, in the pen's colors.
   bool spinner_bitmap(int size) {
     if (!spinnerBitmap || spinnerSize != size) {
       uint32_t *pixels{};
@@ -790,7 +789,7 @@ class Desktop {
     constexpr double pi = 3.14159265358979323846, sweep = pi * 4 / 3;
     const double s = size, center = s / 2, edge = s / 14, half = s * .08,
                  radius = center - half - edge - s * .05,
-                 start = 2 * pi * spinnerFrame / spinner_frames;
+                 start = 2 * pi * double(GetTickCount64() % 1000) / 1000;
     const double ends[2][2]{
         {center + radius * std::cos(start), center + radius * std::sin(start)},
         {center + radius * std::cos(start + sweep),
@@ -1370,8 +1369,8 @@ class Desktop {
           KillTimer(main, event_timer);
           controller->changed(focusPending, layoutPending);
           focusPending = layoutPending = false;
-        } else if (wp == spinner_timer) {
-          spinnerFrame = (spinnerFrame + 1) % spinner_frames;
+        } else if (wp == spinner_timer && spinning) {
+          // A tick queued before KillTimer must not paint over the pen.
           if (spinner_bitmap(spinnerSize))
             present(spinnerBitmap, spinnerSize, nullptr);
         }
