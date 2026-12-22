@@ -28,10 +28,9 @@ constexpr UINT changed_message = WM_APP + 1, tray_message = WM_APP + 2,
 constexpr UINT_PTR poll_timer = 1, event_timer = 2, spinner_timer = 3;
 // Redraw interval of the spinner, which turns once per second.
 constexpr UINT spinner_interval = 40;
-constexpr int undo_id = 101, enabled_id = 110,
-              autostart_id = 111, prepare_id = 112, connect_id = 113,
-              test_id = 114, settings_id = 115, exit_id = 116, auto_id = 120,
-              german_id = 121, english_id = 122, record_id = 130,
+constexpr int enabled_id = 110, autostart_id = 111, prepare_id = 112,
+              connect_id = 113, test_id = 114, settings_id = 115, exit_id = 116,
+              auto_id = 120, german_id = 121, english_id = 122, record_id = 130,
               restore_id = 131, apps_first_id = 300;
 constexpr size_t apps_max = 200;
 constexpr wchar_t main_class[] = L"CodexLanguageFix.Native",
@@ -82,23 +81,20 @@ std::wstring shortcut(UINT m, UINT k) {
 }
 class Desktop {
   HINSTANCE instance = GetModuleHandleW(nullptr);
-  HWND main{}, pen{}, status{}, undo{}, statusLabel{}, settingsWindow{},
-      shortcutBox{}, settingsStatus{}, inlineLabel{}, record{}, restore{},
-      save{}, cancel{};
+  HWND main{}, pen{}, status{}, statusLabel{}, settingsWindow{}, shortcutBox{},
+      settingsStatus{}, inlineLabel{}, record{}, restore{}, save{}, cancel{};
   HFONT font{}, statusFont{};
-  UINT fontDpi{}, themeDpi{};
-  HWND tooltip{};
-  std::wstring undoTip;
+  UINT fontDpi{};
   bool shortcutFailureReported{};
-  HBRUSH surface{}, hoverSurface{}, pressedSurface{}, borderSurface{};
-  HPEN primaryPen{}, accentPen{};
+  HBRUSH surface{}, borderSurface{};
   int statusRegionWidth{}, statusRegionHeight{}, statusRegionRadius{};
   bool dark = true, hotkeyRegistered{}, capturing{}, focusPending{},
        layoutPending{};
-  // Pen indicator beside the caret: cached bitmap and a queued caret refresh.
+  // Pen or check mark beside the caret: cached bitmap and a queued caret
+  // refresh.
   HBITMAP penBitmap{};
   int penSize{};
-  bool penDark{};
+  bool penDark{}, penChecked{};
   bool caretPending{};
   // Spinner shown in the pen's place while a correction runs.
   HBITMAP spinnerBitmap{};
@@ -151,40 +147,6 @@ class Desktop {
         self->controller->set_status(translate("UnexpectedCorrectionFailure"));
     }
     return 0;
-  }
-  static LRESULT CALLBACK no_focus_button(HWND hwnd, UINT msg, WPARAM wp,
-                                          LPARAM lp, UINT_PTR, DWORD_PTR) {
-    if (msg == WM_MOUSEACTIVATE)
-      return MA_NOACTIVATE;
-    if (msg == WM_LBUTTONDOWN) {
-      if (IsWindowEnabled(hwnd)) {
-        SetCapture(hwnd);
-        SendMessageW(hwnd, BM_SETSTATE, TRUE, 0);
-      }
-      return 0;
-    }
-    if (msg == WM_LBUTTONUP) {
-      bool pressed = GetCapture() == hwnd;
-      if (pressed)
-        ReleaseCapture();
-      SendMessageW(hwnd, BM_SETSTATE, FALSE, 0);
-      RECT client{};
-      GetClientRect(hwnd, &client);
-      POINT point{static_cast<short>(LOWORD(lp)),
-                  static_cast<short>(HIWORD(lp))};
-      if (pressed && IsWindowEnabled(hwnd) && PtInRect(&client, point))
-        SendMessageW(GetParent(hwnd), WM_COMMAND,
-                     MAKEWPARAM(GetDlgCtrlID(hwnd), BN_CLICKED),
-                     reinterpret_cast<LPARAM>(hwnd));
-      return 0;
-    }
-    if (msg == WM_CAPTURECHANGED) {
-      SendMessageW(hwnd, BM_SETSTATE, FALSE, 0);
-      return 0;
-    }
-    if (msg == WM_NCDESTROY)
-      RemoveWindowSubclass(hwnd, no_focus_button, 1);
-    return DefSubclassProc(hwnd, msg, wp, lp);
   }
   static void CALLBACK event(HWINEVENTHOOK, DWORD id, HWND hwnd, LONG object,
                              LONG, DWORD, DWORD) {
@@ -271,9 +233,6 @@ class Desktop {
         SendMessageW(h, WM_SETFONT, reinterpret_cast<WPARAM>(font), TRUE);
     for (auto h : settingsLabels)
       SendMessageW(h, WM_SETFONT, reinterpret_cast<WPARAM>(font), TRUE);
-    if (undo)
-      SendMessageW(undo, WM_SETFONT, reinterpret_cast<WPARAM>(statusFont),
-                   TRUE);
     if (statusLabel)
       SendMessageW(statusLabel, WM_SETFONT,
                    reinterpret_cast<WPARAM>(statusFont), TRUE);
@@ -330,18 +289,6 @@ class Desktop {
     if (oldPen && oldPen != HGDI_ERROR)
       SelectObject(dc, oldPen);
   }
-  void rounded_fill(HDC dc, const RECT &bounds, int radius, HBRUSH fill) {
-    if (!fill || bounds.right <= bounds.left || bounds.bottom <= bounds.top)
-      return;
-    auto oldBrush = SelectObject(dc, fill);
-    auto oldPen = SelectObject(dc, GetStockObject(NULL_PEN));
-    RoundRect(dc, bounds.left, bounds.top, bounds.right, bounds.bottom,
-              radius * 2, radius * 2);
-    if (oldBrush && oldBrush != HGDI_ERROR)
-      SelectObject(dc, oldBrush);
-    if (oldPen && oldPen != HGDI_ERROR)
-      SelectObject(dc, oldPen);
-  }
   int text_width(const std::wstring &text, HFONT typeface) {
     if (text.empty())
       return 0;
@@ -362,70 +309,21 @@ class Desktop {
   }
   void status_decorations(HDC dc, const RECT &bounds) {
     const UINT dpi = GetDpiForWindow(status);
-    const int unit = std::max(1, MulDiv(1, int(dpi), 96));
-    const int border = unit;
-    const int glyphLeft = border + MulDiv(3, int(dpi), 96);
+    const int border = std::max(1, px(1, dpi));
+    const int diameter = px(4, dpi);
+    const int centerX = border + px(3, dpi) + px(6, dpi);
     const int centerY = (bounds.top + bounds.bottom) / 2;
-    if (state.can_undo) {
-      if (accentPen) {
-        auto previous = SelectObject(dc, accentPen);
-        MoveToEx(dc, glyphLeft + MulDiv(2, int(dpi), 96),
-                 centerY + MulDiv(1, int(dpi), 96), nullptr);
-        LineTo(dc, glyphLeft + MulDiv(5, int(dpi), 96),
-               centerY + MulDiv(5, int(dpi), 96));
-        LineTo(dc, glyphLeft + MulDiv(11, int(dpi), 96),
-               centerY - MulDiv(3, int(dpi), 96));
-        if (previous && previous != HGDI_ERROR)
-          SelectObject(dc, previous);
-      }
-      RECT undoBounds{};
-      GetClientRect(undo, &undoBounds);
-      int undoX = bounds.right - border - MulDiv(3, int(dpi), 96) -
-                  (undoBounds.right - undoBounds.left);
-      int separatorX = undoX - MulDiv(2, int(dpi), 96);
-      int separatorHeight = MulDiv(9, int(dpi), 96);
-      RECT separator{separatorX, centerY - separatorHeight / 2,
-                     separatorX + unit, centerY + (separatorHeight + 1) / 2};
-      if (borderSurface)
-        FillRect(dc, &separator, borderSurface);
-    } else {
-      int diameter = MulDiv(4, int(dpi), 96);
-      int centerX = glyphLeft + MulDiv(6, int(dpi), 96);
-      auto oldBrush = SelectObject(dc, GetStockObject(DC_BRUSH));
-      auto oldPen = SelectObject(dc, GetStockObject(NULL_PEN));
-      COLORREF oldColor = SetDCBrushColor(
-          dc, dark ? RGB(184, 185, 190) : RGB(107, 108, 114));
-      Ellipse(dc, centerX - diameter / 2, centerY - diameter / 2,
-              centerX + (diameter + 1) / 2, centerY + (diameter + 1) / 2);
-      SetDCBrushColor(dc, oldColor);
-      if (oldBrush && oldBrush != HGDI_ERROR)
-        SelectObject(dc, oldBrush);
-      if (oldPen && oldPen != HGDI_ERROR)
-        SelectObject(dc, oldPen);
-    }
-  }
-  void tooltips() {
-    if (!tooltip) {
-      tooltip = CreateWindowExW(
-          WS_EX_TOPMOST | WS_EX_NOACTIVATE, TOOLTIPS_CLASSW, nullptr,
-          WS_POPUP | TTS_ALWAYSTIP | TTS_NOPREFIX, CW_USEDEFAULT, CW_USEDEFAULT,
-          CW_USEDEFAULT, CW_USEDEFAULT, main, nullptr, instance, nullptr);
-      if (!tooltip)
-        return;
-      TOOLINFOW info{sizeof(info)};
-      info.uFlags = TTF_IDISHWND | TTF_SUBCLASS;
-      info.hwnd = status;
-      info.uId = reinterpret_cast<UINT_PTR>(undo);
-      info.lpszText = const_cast<wchar_t *>(L"");
-      SendMessageW(tooltip, TTM_ADDTOOLW, 0, reinterpret_cast<LPARAM>(&info));
-    }
-    undoTip = translate("UndoTooltip");
-    TOOLINFOW info{sizeof(info)};
-    info.hwnd = status;
-    info.uId = reinterpret_cast<UINT_PTR>(undo);
-    info.lpszText = undoTip.data();
-    SendMessageW(tooltip, TTM_UPDATETIPTEXTW, 0,
-                 reinterpret_cast<LPARAM>(&info));
+    auto oldBrush = SelectObject(dc, GetStockObject(DC_BRUSH));
+    auto oldPen = SelectObject(dc, GetStockObject(NULL_PEN));
+    COLORREF oldColor =
+        SetDCBrushColor(dc, dark ? RGB(184, 185, 190) : RGB(107, 108, 114));
+    Ellipse(dc, centerX - diameter / 2, centerY - diameter / 2,
+            centerX + (diameter + 1) / 2, centerY + (diameter + 1) / 2);
+    SetDCBrushColor(dc, oldColor);
+    if (oldBrush && oldBrush != HGDI_ERROR)
+      SelectObject(dc, oldBrush);
+    if (oldPen && oldPen != HGDI_ERROR)
+      SelectObject(dc, oldPen);
   }
   void settings_layout() {
     if (!settingsWindow || settingsLabels.size() != 3)
@@ -585,10 +483,6 @@ class Desktop {
       controller->changed(true, true);
       return;
     }
-    if (id == undo_id) {
-      controller->undo();
-      return;
-    }
     if (id == connect_id) {
       controller->connect();
       return;
@@ -644,57 +538,33 @@ class Desktop {
       ReleaseDC(nullptr, dc);
     }
     bool value = !count || luminance / count < .52;
-    if (surface && value == dark && themeDpi == fontDpi)
+    if (surface && value == dark)
       return;
 
     COLORREF background = value ? RGB(43, 43, 45) : RGB(255, 255, 255);
-    COLORREF hover = value ? RGB(58, 58, 60) : RGB(243, 243, 243);
-    COLORREF pressed = value ? RGB(68, 68, 70) : RGB(232, 233, 235);
     COLORREF border = value ? RGB(75, 75, 77) : RGB(231, 232, 235);
-    COLORREF primary = value ? RGB(233, 233, 238) : RGB(48, 49, 54);
-    COLORREF accent = value ? RGB(120, 191, 169) : RGB(24, 120, 95);
-    int stroke = std::max(1, MulDiv(1, int(fontDpi), 96));
     HBRUSH nextSurface = CreateSolidBrush(background);
-    HBRUSH nextHover = CreateSolidBrush(hover);
-    HBRUSH nextPressed = CreateSolidBrush(pressed);
     HBRUSH nextBorder = CreateSolidBrush(border);
-    HPEN nextPrimary = CreatePen(PS_SOLID, stroke, primary);
-    HPEN nextAccent = CreatePen(PS_SOLID, stroke, accent);
-    if (!nextSurface || !nextHover || !nextPressed || !nextBorder ||
-        !nextPrimary || !nextAccent) {
-      for (HGDIOBJ object : std::array<HGDIOBJ, 6>{nextSurface, nextHover,
-                                                    nextPressed, nextBorder,
-                                                    nextPrimary, nextAccent})
+    if (!nextSurface || !nextBorder) {
+      for (HGDIOBJ object : {nextSurface, nextBorder})
         if (object)
           DeleteObject(object);
       return;
     }
 
-    auto previousSurface = surface;
-    auto previousHover = hoverSurface;
-    auto previousPressed = pressedSurface;
-    auto previousBorder = borderSurface;
-    auto previousPrimary = primaryPen;
-    auto previousAccent = accentPen;
-    surface = nextSurface;
-    hoverSurface = nextHover;
-    pressedSurface = nextPressed;
-    borderSurface = nextBorder;
-    primaryPen = nextPrimary;
-    accentPen = nextAccent;
-    dark = value;
-    themeDpi = fontDpi;
-    for (HGDIOBJ object : std::array<HGDIOBJ, 6>{
-             previousSurface, previousHover, previousPressed, previousBorder,
-             previousPrimary, previousAccent})
+    for (HGDIOBJ object : {surface, borderSurface})
       if (object)
         DeleteObject(object);
+    surface = nextSurface;
+    borderSurface = nextBorder;
+    dark = value;
     InvalidateRect(status, nullptr, TRUE);
   }
   struct Color {
     double r, g, b;
   };
-  // Neutral grey with a contrasting rim, so pen and spinner read over any text.
+  // Neutral grey for pen and spinner. The contrasting rim keeps them and the
+  // check mark readable over any text.
   Color indicator_body() const {
     return dark ? Color{184, 185, 190} : Color{107, 108, 114};
   }
@@ -735,14 +605,7 @@ class Desktop {
             uint32_t(std::lround(b / samples));
       }
   }
-  // Draws the anti-aliased pen (tip bottom-left) into a premultiplied bitmap.
-  bool pen_bitmap(int size) {
-    if (penBitmap && penSize == size && penDark == dark)
-      return true;
-    uint32_t *pixels{};
-    HBITMAP bitmap = square_bitmap(size, pixels);
-    if (!bitmap)
-      return false;
+  void draw_pen(uint32_t *pixels, int size) const {
     const Color body = indicator_body(), rim = indicator_rim();
     const Color lead = dark ? Color{238, 238, 240} : Color{48, 49, 54};
     const double s = size, margin = s * .1, root = std::sqrt(2.);
@@ -764,11 +627,48 @@ class Desktop {
         return &rim;
       return nullptr;
     });
+  }
+  // Two strokes with round ends, in green instead of the pen's grey.
+  void draw_check(uint32_t *pixels, int size) const {
+    const Color body = dark ? Color{120, 191, 169} : Color{24, 120, 95};
+    const Color rim = indicator_rim();
+    const double s = size, edge = std::max(1., s / 14.), half = s * .12;
+    auto stroke = [](double x, double y, double ax, double ay, double bx,
+                     double by) {
+      const double dx = bx - ax, dy = by - ay;
+      const double at = std::clamp(
+          ((x - ax) * dx + (y - ay) * dy) / (dx * dx + dy * dy), 0., 1.);
+      return std::hypot(x - ax - at * dx, y - ay - at * dy);
+    };
+    paint(pixels, size, [&](double x, double y) -> const Color * {
+      const double distance =
+          std::min(stroke(x, y, s * .2, s * .54, s * .41, s * .75),
+                   stroke(x, y, s * .41, s * .75, s * .8, s * .27));
+      return distance <= half          ? &body
+             : distance <= half + edge ? &rim
+                                       : nullptr;
+    });
+  }
+  // Draws the anti-aliased pen (tip bottom-left) or the check mark into a
+  // premultiplied bitmap.
+  bool pen_bitmap(int size, bool checked) {
+    if (penBitmap && penSize == size && penDark == dark &&
+        penChecked == checked)
+      return true;
+    uint32_t *pixels{};
+    HBITMAP bitmap = square_bitmap(size, pixels);
+    if (!bitmap)
+      return false;
+    if (checked)
+      draw_check(pixels, size);
+    else
+      draw_pen(pixels, size);
     if (penBitmap)
       DeleteObject(penBitmap);
     penBitmap = bitmap;
     penSize = size;
     penDark = dark;
+    penChecked = checked;
     return true;
   }
   // Draws the spinner at the current time: an arc with round ends, turning
@@ -811,10 +711,11 @@ class Desktop {
     return true;
   }
   // The pen shows while the shortcut can correct the focused editor, the
-  // spinner while a correction runs.
+  // spinner while a correction runs, the check mark once it is finished.
   bool pen_ready() const {
     if (!settings.enabled || settingsWindow || !state.snapshot ||
-        !(state.busy || (hotkeyRegistered && state.available)))
+        !(state.busy || state.corrected ||
+          (hotkeyRegistered && state.available)))
       return false;
     // Only beside a field whose window is in front.
     HWND host = reinterpret_cast<HWND>(state.snapshot->host_window);
@@ -880,7 +781,8 @@ class Desktop {
       ShowWindow(pen, SW_HIDE);
   }
   // Shows the pen beside the blinking caret while the shortcut can correct
-  // the focused editor, and the spinner in its place while a correction runs.
+  // the focused editor, and in its place the spinner while a correction runs
+  // and the check mark while the corrected text is unchanged.
   void follow_caret() {
     caretPending = false;
     std::optional<Rect> box;
@@ -898,7 +800,8 @@ class Desktop {
     }
     const bool busy = box && state.busy;
     const int size = box ? int(box->width) : 0;
-    if (!box || !(busy ? spinner_bitmap(size) : pen_bitmap(size))) {
+    if (!box ||
+        !(busy ? spinner_bitmap(size) : pen_bitmap(size, state.corrected))) {
       hide_pen();
       return;
     }
@@ -967,7 +870,6 @@ class Desktop {
     }
     UINT dpi = GetDpiForWindow(status);
     fonts(dpi);
-    tooltips();
     theme(s.bounds);
     follow_caret();
     double scale = dpi / 96.;
@@ -981,9 +883,6 @@ class Desktop {
       return;
     }
     auto r = *placement;
-    EnableWindow(undo, !state.busy);
-    const std::wstring undoLabel = translate("Undo");
-    SetWindowTextW(undo, undoLabel.c_str());
     SetWindowTextW(statusLabel, state.message.c_str());
     bool visible = false;
     if (!state.message.empty()) {
@@ -996,22 +895,13 @@ class Desktop {
                                   maxTextWidth);
       if (messageWidth == 0)
         messageWidth = std::min(px(64, dpi), maxTextWidth);
-      const int undoTextWidth = state.can_undo
-                                    ? text_width(undoLabel, statusFont)
-                                    : 0;
-      const int undoWidth = state.can_undo
-                                ? px(10 + 12 + 3, dpi) + undoTextWidth
-                                : 0;
       const int right = px(3, dpi) + border;
-      const int separatorSpace = state.can_undo ? px(2, dpi) : 0;
-      const int maxStatusWidth = px(state.can_undo ? 280 : 220, dpi);
-      int width = left + messageWidth + textRight + separatorSpace + undoWidth +
-                  right;
+      const int maxStatusWidth = px(220, dpi);
+      int width = left + messageWidth + textRight + right;
       if (width > maxStatusWidth) {
         messageWidth = std::max(
             0, messageWidth - (width - maxStatusWidth));
-        width = left + messageWidth + textRight + separatorSpace + undoWidth +
-                right;
+        width = left + messageWidth + textRight + right;
       }
       int labelWidth = messageWidth + textRight;
       int gap = px(4, dpi);
@@ -1038,73 +928,12 @@ class Desktop {
                      statusRegionRadius);
         const int innerHeight = std::max(1, statusHeight - 2 * border);
         MoveWindow(statusLabel, left, border, labelWidth, innerHeight, TRUE);
-        int undoX = width - border - px(3, dpi) - undoWidth;
-        MoveWindow(undo, undoX, border, undoWidth, innerHeight, TRUE);
-        ShowWindow(undo, state.can_undo ? SW_SHOWNA : SW_HIDE);
         visible = true;
         break;
       }
     }
     if (!visible)
       ShowWindow(status, SW_HIDE);
-  }
-  void draw_button(DRAWITEMSTRUCT *d) {
-    bool pressed = (d->itemState & ODS_SELECTED) != 0;
-    bool hot = (d->itemState & ODS_HOTLIGHT) != 0;
-    auto base = surface ? surface : GetSysColorBrush(COLOR_WINDOW);
-    auto fill = pressed && pressedSurface ? pressedSurface
-                : hot && hoverSurface  ? hoverSurface
-                                       : base;
-    COLORREF primary = dark ? RGB(233, 233, 238) : RGB(48, 49, 54);
-    if (d->itemState & ODS_DISABLED)
-      primary = dark ? RGB(153, 154, 158) : RGB(135, 136, 141);
-    SetBkMode(d->hDC, TRANSPARENT);
-    SetTextColor(d->hDC, primary);
-    auto previous = SelectObject(d->hDC, statusFont ? statusFont : font);
-    RECT r = d->rcItem;
-    {
-      FillRect(d->hDC, &r, base);
-      if ((hot || pressed) && fill != base) {
-        int inset = std::max(1, px(1));
-        RECT hoverBounds{r.left + inset, r.top + inset, r.right - inset,
-                         r.bottom - inset};
-        rounded_fill(d->hDC, hoverBounds, px(4), fill);
-      }
-      auto label = translate("Undo");
-      UINT dpi = GetDpiForWindow(status);
-      int iconWidth = px(12, dpi), iconGap = px(3, dpi);
-      int labelWidth = text_width(label, statusFont);
-      int contentWidth = iconWidth + iconGap + labelWidth;
-      int iconX = r.left + std::max(0, (int(r.right - r.left) - contentWidth) / 2);
-      int iconY = (r.top + r.bottom) / 2 - px(6, dpi);
-      if (primaryPen) {
-        auto old = SelectObject(d->hDC, primaryPen);
-        POINT arrow[]{
-            {iconX + MulDiv(5, int(dpi), 96), iconY + MulDiv(2, int(dpi), 96)},
-            {iconX + MulDiv(2, int(dpi), 96), iconY + MulDiv(5, int(dpi), 96)},
-            {iconX + MulDiv(5, int(dpi), 96), iconY + MulDiv(8, int(dpi), 96)}};
-        Polyline(d->hDC, arrow, 3);
-        POINT returnArrow[]{
-            {iconX + MulDiv(2, int(dpi), 96), iconY + MulDiv(5, int(dpi), 96)},
-            {iconX + MulDiv(7, int(dpi), 96), iconY + MulDiv(5, int(dpi), 96)},
-            {iconX + MulDiv(9, int(dpi), 96), iconY + MulDiv(6, int(dpi), 96)},
-            {iconX + MulDiv(10, int(dpi), 96), iconY + MulDiv(8, int(dpi), 96)},
-            {iconX + MulDiv(9, int(dpi), 96), iconY + MulDiv(10, int(dpi), 96)},
-            {iconX + MulDiv(6, int(dpi), 96), iconY + MulDiv(10, int(dpi), 96)}};
-        Polyline(d->hDC, returnArrow, 6);
-        if (old && old != HGDI_ERROR)
-          SelectObject(d->hDC, old);
-      }
-      RECT labelBounds{iconX + iconWidth + iconGap, r.top,
-                       r.right - px(4, dpi), r.bottom};
-      DrawTextW(d->hDC, label.c_str(), -1, &labelBounds,
-                DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS |
-                    DT_NOPREFIX);
-    }
-    if (previous && previous != HGDI_ERROR)
-      SelectObject(d->hDC, previous);
-    if (d->itemState & ODS_FOCUS)
-      DrawFocusRect(d->hDC, &d->rcItem);
   }
   void settings_inline(const std::wstring &text) {
     currentInline = text;
@@ -1269,10 +1098,6 @@ class Desktop {
   LRESULT message(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     if (msg == WM_MOUSEACTIVATE && (hwnd == pen || hwnd == status))
       return MA_NOACTIVATE;
-    if (msg == WM_DRAWITEM) {
-      draw_button(reinterpret_cast<DRAWITEMSTRUCT *>(lp));
-      return TRUE;
-    }
     if (msg == WM_CTLCOLORSTATIC && (hwnd == status)) {
       auto dc = reinterpret_cast<HDC>(wp);
       SetTextColor(dc, dark ? RGB(184, 185, 190) : RGB(107, 108, 114));
@@ -1398,10 +1223,6 @@ class Desktop {
         return 0;
       }
     }
-    if (hwnd == status && msg == WM_COMMAND) {
-      command(LOWORD(wp));
-      return 0;
-    }
     return DefWindowProcW(hwnd, msg, wp, lp);
   }
 
@@ -1425,8 +1246,6 @@ public:
     Shell_NotifyIconW(NIM_DELETE, &tray);
     if (settingsWindow)
       DestroyWindow(settingsWindow);
-    if (tooltip)
-      DestroyWindow(tooltip);
     if (status)
       DestroyWindow(status);
     if (pen)
@@ -1437,9 +1256,8 @@ public:
       DeleteObject(font);
     if (statusFont)
       DeleteObject(statusFont);
-    for (HGDIOBJ object : std::array<HGDIOBJ, 8>{
-             surface, hoverSurface, pressedSurface, borderSurface, primaryPen,
-             accentPen, penBitmap, spinnerBitmap})
+    for (HGDIOBJ object : std::array<HGDIOBJ, 4>{surface, borderSurface,
+                                                 penBitmap, spinnerBitmap})
       if (object)
         DeleteObject(object);
   }
@@ -1504,10 +1322,6 @@ public:
     statusLabel =
         child(status, L"STATIC", L"", SS_LEFT | SS_CENTERIMAGE | SS_ENDELLIPSIS,
               0, 6, 0, 180, 26);
-    undo = child(status, L"BUTTON", translate("Undo"), BS_OWNERDRAW, undo_id,
-                 190, 0, 70, 26);
-    SetWindowSubclass(undo, no_focus_button, 1, 0);
-    SendMessageW(undo, WM_SETFONT, reinterpret_cast<WPARAM>(statusFont), TRUE);
     SendMessageW(statusLabel, WM_SETFONT, reinterpret_cast<WPARAM>(statusFont),
                  TRUE);
     composer = std::make_unique<ComposerClient>();

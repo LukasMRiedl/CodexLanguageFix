@@ -6,7 +6,9 @@
 namespace clf {
 struct ViewState {
   std::optional<Snapshot> snapshot;
-  bool busy{}, can_undo{}, shortcut_eligible{};
+  bool busy{}, shortcut_eligible{};
+  // The field still holds the text of the last finished correction.
+  bool corrected{};
   // The shortcut would correct the focused field now: Codex is usable and the
   // field holds non-blank text within the length limit.
   bool available{};
@@ -21,7 +23,6 @@ public:
   void tick();
   void changed(bool focus_changed, bool layout_changed);
   void correct(bool from_shortcut = false);
-  void undo();
   void configure(Settings);
   void settings_open(bool);
   void test_connection();

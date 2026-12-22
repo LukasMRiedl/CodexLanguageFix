@@ -16,7 +16,8 @@ Tastenkürzel.
 
 Ein kleiner Stift am Textzeiger zeigt, dass die Korrektur für das fokussierte
 Feld bereit ist. Ausgelöst wird sie über das eingestellte Tastenkürzel. Solange
-sie läuft, dreht sich an der Stelle des Stifts ein Ladesymbol.
+sie läuft, dreht sich an der Stelle des Stifts ein Ladesymbol. Ist sie fertig,
+steht dort ein grüner Haken, bis du den Text änderst oder erneut korrigierst.
 Codex und LearnHarness werden wie jede andere App behandelt. Ein lokaler
 LearnHarness-Fork, der über `electron.exe` läuft, erscheint im Menü als eigene
 App.
@@ -40,8 +41,8 @@ ruhen, und ein Claude-Prozess wartet bereits gestartet auf die nächste Anfrage.
 Das spart den Start der CLI (rund 1 s) und belegt dafür etwa 115 MB RAM. Höchstens
 alle fünf Minuten fragt die App bei einer Korrektur im Hintergrund
 `account/rateLimits/read` ab; meldet Codex `ordinaryUsageAllowed`, korrigiert
-wieder Codex und der wartende Prozess wird beendet. Die Anzeige nennt jeweils den
-Anbieter, der korrigiert hat.
+wieder Codex und der wartende Prozess wird beendet. In den
+Einstellungen nennt „Letzter Status“ den Anbieter, der korrigiert hat.
 
 Live-Prüfung: `CLF_RUN_LIVE=1` und `CLF_LIVE_BACKEND=claude` setzen und
 `native/build/Release/live_backend_probe.exe` starten.
@@ -97,8 +98,7 @@ Für UI- und Vordergrundtests werden ausschließlich künstliche Entwürfe verwe
 
 Vor dem Schreiben werden Prozess, Fenster, Runtime-ID, Fokus, Ausgangstext und
 Auswahl erneut geprüft. Änderungen werden rückgelesen. Ein unklarer Teilschreibzustand
-wird nicht automatisch wiederholt. Undo ist an den unveränderten korrigierten Text
-und die ursprüngliche Editoridentität gebunden.
+wird nicht automatisch wiederholt.
 
 Historische Tokens und Layoutcaches enthalten reine Daten. Layoutprüfungen lesen
 Identität und Geometrie frisch. Ein dokumentweiter Fallback wird als vollständige

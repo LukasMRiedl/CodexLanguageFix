@@ -114,6 +114,7 @@ public:
   std::atomic<int> calls{}, prepares{}, cancelled{}, auxiliary_calls{};
   bool hold_auxiliary{};
   const char *warm_up_error{};
+  std::atomic<const char *> error{};
   void warm_up(std::stop_token = {}) override {
     if (warm_up_error)
       throw AppError(warm_up_error);
@@ -127,6 +128,8 @@ public:
       ++cancelled;
       throw AppError("CheckCancelled");
     }
+    if (error)
+      throw AppError(error.load());
     auto value = text;
     auto offset = value.find(L"korekt");
     if (offset != std::wstring::npos)
@@ -176,7 +179,9 @@ void test_availability() {
   require(controller.view().busy && controller.view().message.empty(),
           "busy_shows_spinner_instead_of_text");
   b.release();
-  until([&] { return controller.view().can_undo && controller.view().available; });
+  until([&] {
+    return controller.view().corrected && controller.view().available;
+  });
   c.text(L"  \n ");
   controller.tick();
   until([&] { return !controller.view().snapshot; });
@@ -199,7 +204,8 @@ void test_availability() {
   blocked.tick();
   std::this_thread::sleep_for(50ms);
   require(!blocked.view().available, "signed_out_unavailable");
-}void test_exact_undo() {
+}
+void test_check_mark_until_text_changes() {
   Composer c;
   Backend b;
   Controller controller(c, b, Settings{}, [] {});
@@ -207,11 +213,46 @@ void test_availability() {
   controller.correct(true);
   until([&] { return b.calls == 1; });
   b.release();
-  until([&] { return controller.view().can_undo; });
+  until([&] { return controller.view().corrected; });
   require(c.text() == L"Der Satz ist korrekt.", "correction_applied");
-  controller.undo();
-  until([&] { return c.writes == 2 && !controller.view().busy; });
-  require(c.text() == L"Der Satz ist korekt.", "undo_exact");
+  require(controller.view().message.empty() &&
+              controller.view().last_status.starts_with(
+                  translate("ChangeCountOne")),
+          "check_mark_instead_of_text");
+  until([&] { return controller.view().available; });
+  require(controller.view().corrected, "check_mark_survives_layout_refresh");
+  c.text(L"Der Satz ist korrekt. Und");
+  controller.tick();
+  until([&] { return !controller.view().corrected; });
+  require(controller.view().available, "pen_returns_after_edit");
+}
+void test_check_mark_without_changes() {
+  Composer c;
+  c.text(L"Alles richtig.");
+  Backend b;
+  b.release();
+  Controller controller(c, b, Settings{}, [] {});
+  visible(controller);
+  controller.correct();
+  until([&] { return controller.view().corrected; });
+  require(controller.view().message.empty() && c.text() == L"Alles richtig.",
+          "unchanged_text_shows_check_mark");
+}
+void test_failure_after_check_mark() {
+  Composer c;
+  Backend b;
+  b.release();
+  Controller controller(c, b, Settings{}, [] {});
+  visible(controller);
+  controller.correct();
+  until([&] { return controller.view().corrected; });
+  b.error = "LunaRequestFailed";
+  controller.correct();
+  until([&] {
+    return controller.view().message == translate("LunaRequestFailed");
+  });
+  until([&] { return controller.view().available; });
+  require(!controller.view().corrected, "failure_shows_text_and_pen");
 }
 void test_editing_ends_before_layout_refresh() {
   Composer c;
@@ -228,7 +269,7 @@ void test_editing_ends_before_layout_refresh() {
   until([&] { return c.writes == 1 && c.polls > previous; });
   require(!controller.view().busy, "correction_finishes_before_layout");
   c.release_capture();
-  until([&] { return controller.view().can_undo; });
+  until([&] { return controller.view().corrected; });
 }
 void test_changed_text() {
   Composer c;
@@ -275,7 +316,7 @@ void test_focus_hides_while_capture_is_blocked() {
   }
   controller.changed(true, false);
   const auto hidden = controller.view();
-  require(!hidden.snapshot && !hidden.shortcut_eligible && !hidden.can_undo,
+  require(!hidden.snapshot && !hidden.shortcut_eligible && !hidden.corrected,
           "focus_change_hides_before_blocked_worker_returns");
 }
 void test_busy_before_capture() {
@@ -295,7 +336,7 @@ void test_busy_before_capture() {
   require(b.calls == 0 && !reading.available && reading.message.empty(),
           "spinner_replaces_pen_while_field_is_read");
   c.release_capture();
-  until([&] { return controller.view().can_undo; });
+  until([&] { return controller.view().corrected; });
 }
 void test_partial_not_retried() {
   Composer c;
@@ -307,27 +348,10 @@ void test_partial_not_retried() {
   until([&] { return b.calls == 1; });
   b.release();
   until([&] { return c.writes == 1 && !controller.view().busy; });
-  controller.undo();
   std::this_thread::sleep_for(30ms);
   require(c.writes == 1 && c.text() == L"uncertain partial" &&
-              !controller.view().can_undo,
-          "partial_not_replayed_or_undone");
-}
-void test_stale_undo() {
-  Composer c;
-  Backend b;
-  b.release();
-  Controller controller(c, b, Settings{}, [] {});
-  visible(controller);
-  controller.correct();
-  until([&] { return controller.view().can_undo; });
-  c.text(L"Neue Eingabe");
-  controller.undo();
-  until([&] {
-    return !controller.view().busy &&
-           controller.view().last_status == translate("UndoUnavailable");
-  });
-  require(c.writes == 1 && c.text() == L"Neue Eingabe", "stale_undo_rejected");
+              !controller.view().corrected,
+          "partial_not_replayed_or_checked");
 }
 void test_worker_failure_recovers() {
   Composer c;
@@ -345,7 +369,7 @@ void test_worker_failure_recovers() {
   require(!controller.view().busy, "capture_failure_busy_cleared");
   b.release();
   controller.correct();
-  until([&] { return controller.view().can_undo; });
+  until([&] { return controller.view().corrected; });
 }
 void test_preparation_adopted_once(const char *host) {
   Composer c;
@@ -362,7 +386,7 @@ void test_preparation_adopted_once(const char *host) {
   until([&] { return controller.view().busy; });
   require(b.calls == 1, "manual_waits_matching_preparation");
   b.release();
-  until([&] { return controller.view().can_undo; });
+  until([&] { return controller.view().corrected; });
   require(b.calls == 2 && b.prepares == 1 && c.writes == 1,
           "manual_adopts_preparation_then_cache_path");
   std::this_thread::sleep_for(1250ms);
@@ -444,21 +468,22 @@ int main() {
   try {
     set_language("de");
     test_availability();
-    test_exact_undo();
+    test_check_mark_until_text_changes();
+    test_check_mark_without_changes();
+    test_failure_after_check_mark();
     test_editing_ends_before_layout_refresh();
     test_changed_text();
     test_focus_changed();
     test_focus_hides_while_capture_is_blocked();
     test_busy_before_capture();
     test_partial_not_retried();
-    test_stale_undo();
     test_worker_failure_recovers();
     test_preparation_adopted_once("Codex");
     test_preparation_adopted_once("App");
     test_disabled_and_settings_cancel();
     test_identity_rejected_without_poll();
     test_shutdown_cancels_all_work();
-    std::cout << "18 controller scenarios passed\n";
+    std::cout << "19 controller scenarios passed\n";
     return 0;
   } catch (const std::exception &e) {
     std::cerr << e.what() << '\n';

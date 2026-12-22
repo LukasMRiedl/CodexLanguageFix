@@ -68,13 +68,8 @@ struct Controller::Impl {
   Clock::time_point observed_at{}, transient_until{};
   bool attempted{}, handled{}, busy{}, auxiliary_busy{};
   std::wstring transient;
-  struct Undo {
-    Snapshot snapshot;
-    std::wstring original, corrected;
-    int changes;
-    std::wstring provider;
-  };
-  std::optional<Undo> undo_state;
+  // The field and its text after the last finished correction.
+  std::optional<Snapshot> corrected;
 
   Impl(IComposer &c, IBackend &b, Settings s, std::function<void()> n)
       : composer(c), backend(b), settings(std::move(s)), notify(std::move(n)) {
@@ -167,7 +162,7 @@ struct Controller::Impl {
       std::lock_guard lock(view_mutex);
       state.snapshot.reset();
       state.shortcut_eligible = state.available = false;
-      state.can_undo = false;
+      state.corrected = false;
       state.busy = busy;
     }
     publish();
@@ -265,16 +260,11 @@ struct Controller::Impl {
         transient.clear();
     }
     observe(*snapshot);
-    const bool can_undo = undo_state &&
-                          same_editor(undo_state->snapshot, *snapshot) &&
-                          snapshot->text == undo_state->corrected;
-    // A running correction shows no text: the desktop puts a spinner in
-    // place of the caret pen.
+    // Neither a running nor a finished correction shows text: the desktop puts
+    // a spinner or a check mark in place of the caret pen.
     std::wstring label;
     if (Clock::now() < transient_until)
       label = transient;
-    else if (can_undo && !busy)
-      label = count_message(undo_state->changes, undo_state->provider);
     {
       std::lock_guard lock(view_mutex);
       if (generation != focus_generation.load())
@@ -284,7 +274,8 @@ struct Controller::Impl {
       state.shortcut_eligible = state.snapshot->keyboard_focused;
       state.available = state.shortcut_eligible && !busy && codex_usable &&
                         state.snapshot->text.size() <= 20000;
-      state.can_undo = can_undo && !busy;
+      state.corrected =
+          !busy && corrected && unchanged(*corrected, *state.snapshot);
       state.message = std::move(label);
     }
     publish();
@@ -332,7 +323,7 @@ struct Controller::Impl {
         focus_generation.fetch_add(1);
         state.snapshot.reset();
         state.shortcut_eligible = state.available = false;
-        state.can_undo = false;
+        state.corrected = false;
       }
       cancel_request();
       publish();
@@ -350,8 +341,9 @@ struct Controller::Impl {
     {
       std::lock_guard lock(view_mutex);
       state.busy = false;
-      if (!undo_state)
-        state.can_undo = false;
+      // Show the result before the field is read again.
+      state.corrected = corrected && state.snapshot &&
+                        same_editor(*corrected, *state.snapshot);
       if (state.snapshot && Clock::now() < transient_until)
         state.message = transient;
     }
@@ -367,7 +359,7 @@ struct Controller::Impl {
       {
         std::lock_guard lock(view_mutex);
         state.busy = true;
-        state.available = state.can_undo = false;
+        state.available = state.corrected = false;
         state.message.clear();
       }
       publish();
@@ -390,6 +382,7 @@ struct Controller::Impl {
         return;
       }
       request_snapshot = snapshot;
+      corrected.reset();
       transient.clear();
       {
         std::lock_guard lock(cancel_mutex);
@@ -437,25 +430,15 @@ struct Controller::Impl {
                   throw AppError("CheckCancelled");
                 auto result =
                     composer.replace(*active, snapshot.text, outcome.text);
-                if (result.state != WriteState::applied) {
-                  undo_state.reset();
+                if (result.state != WriteState::applied)
                   throw AppError("WriteRejected");
-                }
-                if (outcome.text == snapshot.text) {
-                  message(translate("NoChangesFoundProvider",
-                                    {provider_name(outcome.profile)}),
-                          &snapshot);
-                } else {
-                  auto corrected = *active;
-                  corrected.text = outcome.text;
-                  suppress(corrected);
-                  undo_state = Undo{*active, snapshot.text, outcome.text,
-                                    outcome.change_count,
-                                    provider_name(outcome.profile)};
-                  message(count_message(outcome.change_count,
-                                        provider_name(outcome.profile)),
-                          &snapshot);
-                }
+                active->text = outcome.text;
+                suppress(*active);
+                corrected = std::move(active);
+                const auto provider = provider_name(outcome.profile);
+                status(outcome.text == snapshot.text
+                           ? translate("NoChangesFoundProvider", {provider})
+                           : count_message(outcome.change_count, provider));
               } catch (const AppError &e) {
                 message(translate(e.key, e.args), &snapshot);
               } catch (...) {
@@ -489,36 +472,6 @@ struct Controller::Impl {
         message(translate("UnexpectedCorrectionFailure"));
         refresh();
       }
-    });
-  }
-  void undo() {
-    post([this] {
-      if (busy || !undo_state || !settings.enabled || in_settings)
-        return;
-      busy = true;
-      const auto generation = focus_generation.load();
-      try {
-        auto current = composer.capture(false, false);
-        if (generation != focus_generation.load() || !current ||
-            !same_editor(undo_state->snapshot, *current) ||
-            current->text != undo_state->corrected)
-          throw AppError("UndoUnavailable");
-        if (generation != focus_generation.load())
-          throw AppError("UndoUnavailable");
-        auto result =
-            composer.replace(*current, current->text, undo_state->original);
-        if (result.state != WriteState::applied)
-          throw AppError("UndoFailed");
-        current->text = undo_state->original;
-        suppress(*current);
-        undo_state.reset();
-        message(translate("UndoCompleted"));
-      } catch (const AppError &e) {
-        message(translate(e.key, e.args));
-      } catch (...) {
-        message(translate("UndoFailed"));
-      }
-      finish_request();
     });
   }
   void connection(bool login) {
@@ -570,7 +523,6 @@ ViewState Controller::view() const {
 void Controller::tick() { impl_->tick(); }
 void Controller::changed(bool f, bool l) { impl_->changed(f, l); }
 void Controller::correct(bool s) { impl_->correct(s); }
-void Controller::undo() { impl_->undo(); }
 void Controller::configure(Settings s) {
   impl_->focus_generation.fetch_add(1);
   impl_->cancel_request();
